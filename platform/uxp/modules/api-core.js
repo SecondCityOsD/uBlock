@@ -334,6 +334,58 @@ const changeOf = (oldValue, newValue) => {
 // own (chrome) origin per extension.
 const storageDatabaseName = addonId => `uxp-webext-storage:${addonId}`;
 
+// Sizes on disk, for storage.local.getBytesInUse() (OS.File: off the main
+// thread).
+
+// A directory's entries; none if it doesn't exist.
+const listDirectory = async function(OS, path) {
+    const iterator = new OS.File.DirectoryIterator(path);
+    const out = [];
+    try {
+        for (;;) {
+            const entries = await iterator.nextBatch(64);
+            if ( entries.length === 0 ) { break; }
+            out.push(...entries);
+        }
+    } catch {
+    } finally {
+        iterator.close();
+    }
+    return out;
+};
+
+const sizeOnDisk = async function(OS, entry) {
+    if ( entry.isDir ) {
+        let total = 0;
+        for ( const child of await listDirectory(OS, entry.path) ) {
+            total += await sizeOnDisk(OS, child);
+        }
+        return total;
+    }
+    if ( entry.isSymLink ) { return 0; }
+    try {
+        return (await OS.File.stat(entry.path)).size;
+    } catch {
+        return 0;
+    }
+};
+
+// What follows the digits in the names of a database's files: IndexedDB
+// names them after a hash of the database's name, then at most 21
+// characters of its escaped name, taken alternately from its start and its
+// end (Gecko's GetDatabaseFilename()).
+const idbFileTail = function(name) {
+    const escaped = name.replace(/[^A-Za-z0-9*\-._]/g, c => c.charCodeAt(0) < 0x80
+        ? `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`
+        : encodeURIComponent(c)
+    );
+    let out = '';
+    for ( let i = 0, j = escaped.length - 1; i <= j && out.length < 21; ) {
+        out += out.length % 2 === 0 ? escaped[i++] : escaped[j--];
+    }
+    return out;
+};
+
 const StorageService = class {
     constructor(extension) {
         this.extension = extension;
@@ -524,6 +576,41 @@ const StorageService = class {
         return total;
     }
 
+    // storage.local: for given keys, as getBytesInUse() above; for all of
+    // it, what the extension keeps on disk, which Firefox's extensions get
+    // from navigator.storage.estimate() (uBO adds the two; UXP has no
+    // navigator.storage): its origin's databases (uBO's cache of filter
+    // lists and selfie) and storage.local's database, from their files.
+    async localBytesInUse(keys) {
+        if ( keys !== null && keys !== undefined ) {
+            return this.getBytesInUse('local', keys);
+        }
+        const { OS } = Cu.import('resource://gre/modules/osfile.jsm', {});
+        const storage = OS.Path.join(OS.Constants.Path.profileDir, 'storage');
+        let total = 0;
+        // Origins with attributes (addonId) follow a ^ in the name.
+        const origin = `moz-extension+++${this.extension.uuid}`;
+        for ( const repository of [ 'default', 'permanent', 'temporary' ] ) {
+            for ( const entry of await listDirectory(OS, OS.Path.join(storage, repository)) ) {
+                if ( entry.name !== origin && entry.name.startsWith(`${origin}^`) === false ) { continue; }
+                total += await sizeOnDisk(OS, entry);
+            }
+        }
+        const tail = `${idbFileTail(storageDatabaseName(this.extension.id))}.`;
+        let found = false;
+        for ( const entry of await listDirectory(OS, OS.Path.join(storage, 'permanent', 'chrome', 'idb')) ) {
+            const rest = entry.name.replace(/^\d+/, '');
+            if ( rest === entry.name || rest.startsWith(tail) === false ) { continue; }
+            found = true;
+            total += await sizeOnDisk(OS, entry);
+        }
+        // Its files not found: what its items weigh.
+        if ( found === false ) {
+            total += await this.getBytesInUse('local', null);
+        }
+        return total;
+    }
+
     getManaged(keys) {
         let store = null;
         try {
@@ -570,7 +657,9 @@ const StorageService = class {
             onChanged: this.areaChanged[name],
         });
         return {
-            local: area('local'),
+            local: Object.assign(area('local'), {
+                getBytesInUse: apiAsync((context, keys) => this.localBytesInUse(keys)),
+            }),
             session: Object.assign(area('session'), {
                 QUOTA_BYTES: 10485760,
             }),
