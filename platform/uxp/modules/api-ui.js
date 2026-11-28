@@ -397,6 +397,13 @@ PopupView.EVENTS = [ 'DOMWindowClose', 'DOMContentLoaded', 'load', 'MozScrolledA
 
 const CUSTOMIZE_DIALOG_URL = 'chrome://global/content/customizeToolbar.xul';
 
+// A toolbar's `currentset` names these by kind: their elements' local names.
+const TOOLBAR_SPECIAL_ITEMS = new Map([
+    [ 'spacer', 'toolbarspacer' ],
+    [ 'separator', 'toolbarseparator' ],
+    [ 'spring', 'toolbarspring' ],
+]);
+
 const customizeDialogStyleOf = id => `
 #${id} {
     list-style-image: var(${cssProperty('icon')}) !important;
@@ -468,7 +475,8 @@ const PaleMoonButton = class {
     }
 
     // Onto the toolbar whose persisted `currentset` names the button, where
-    // it names it; on first run, at the end of the navigation bar.
+    // it names it: before the first item after it which the toolbar has; on
+    // first run, at the end of the navigation bar.
     place(doc, toolbox) {
         const toolbars = Array.from(toolbox.externalToolbars || []);
         for ( const child of toolbox.children ) {
@@ -479,11 +487,25 @@ const PaleMoonButton = class {
             const index = currentset.indexOf(this.id);
             if ( index === -1 || typeof toolbar.insertItem !== 'function' ) { continue; }
             let before = null;
-            for ( const id of currentset.slice(index + 1) ) {
-                const node = doc.getElementById(id);
-                if ( node !== null && node.parentNode === toolbar ) {
+            // `currentset` names spaces, separators and flexible spaces by
+            // their kind ("spacer", "separator", "spring"), not by their IDs,
+            // made up as the toolbar is built: the nth of a kind there is the
+            // toolbar's nth element of that kind.
+            const kindsSeen = new Map();
+            for ( let i = 0; i < currentset.length && before === null; i++ ) {
+                const id = currentset[i];
+                const kind = TOOLBAR_SPECIAL_ITEMS.get(id);
+                let nth = 0;
+                if ( kind !== undefined ) {
+                    nth = kindsSeen.get(id) || 0;
+                    kindsSeen.set(id, nth + 1);
+                }
+                if ( i <= index ) { continue; }
+                const node = kind !== undefined
+                    ? Array.from(toolbar.children).filter(n => n.localName === kind)[nth]
+                    : doc.getElementById(id);
+                if ( node && node.parentNode === toolbar ) {
                     before = node;
-                    break;
                 }
             }
             toolbar.insertItem(this.id, before);
