@@ -58,6 +58,13 @@ const POPUP_MAX_WIDTH = 800;
 const POPUP_MAX_HEIGHT = 600;
 const MENU_MARK = `data-${NAME_PREFIX}-menu`;
 const KEYSET_ID = `${NAME_PREFIX}-commands`;
+// The button's binding, in the package beside this file: the toolkit's
+// badged button, its badge on the corner of the icon the button names.
+const BUTTON_BINDING_URL = `chrome://${NAME_PREFIX}/content/uxp/badged-button.xml#toolbarbutton-badged`;
+// browserAction.setBadgePosition()'s corners; the toolkit's is the default.
+const BADGE_POSITIONS = new Set([ 'top-left', 'top-right', 'bottom-left', 'bottom-right' ]);
+const BADGE_POSITION_DEFAULT = 'top-right';
+const BADGE_SIDES = [ 'top', 'bottom', 'left', 'right' ];
 // The CSS properties the runtime sets on its button and panel.
 const cssProperty = name => `--${NAME_PREFIX}-${name}`;
 const XPI_PROVIDER_URL = 'resource://gre/modules/addons/XPIProvider.jsm';
@@ -731,6 +738,27 @@ toolbar #${id} > .toolbarbutton-badge-stack > .toolbarbutton-icon {
 }
 #${id} .toolbarbutton-badge[value=""] {
     display: none !important;
+}
+/* The badge on the corner of the icon the button names (renderWindow()),
+   overhanging it as the toolkit's does at the top end: 6px out of the
+   icon's top or bottom, 8px out of its side. */
+#${id}.badged-button {
+    -moz-binding: url("${BUTTON_BINDING_URL}") !important;
+}
+#${id} .toolbarbutton-badge {
+    margin: 0 !important;
+}
+#${id}[badgetop] .toolbarbutton-badge {
+    margin-top: -6px !important;
+}
+#${id}[badgebottom] .toolbarbutton-badge {
+    margin-bottom: -6px !important;
+}
+#${id}[badgeleft] .toolbarbutton-badge {
+    margin-left: -8px !important;
+}
+#${id}[badgeright] .toolbarbutton-badge {
+    margin-right: -8px !important;
 }`;
 
 const BrowserAction = class {
@@ -755,6 +783,8 @@ const BrowserAction = class {
         };
         this.defaults = Object.assign({}, this.manifestDefaults);
         this.tabValues = new Map();
+        // The badge's corner, the same for every tab.
+        this.badgePosition = BADGE_POSITION_DEFAULT;
         this.onClicked = new EventManager('browserAction.onClicked');
         this.host = CustomizableUI !== null
             ? new BasiliskButton(this)
@@ -814,6 +844,24 @@ const BrowserAction = class {
         style.setProperty(cssProperty('icon-large'), cssURL(iconURLFor(state.icons, 32, win)));
         style.setProperty(cssProperty('badge-background'), state.badgeBackgroundColor);
         style.setProperty(cssProperty('badge-color'), state.badgeTextColor);
+        // The badge's corner: its two sides become the badge's stack offsets
+        // (badged-button.xml).
+        const sides = this.badgePosition.split('-');
+        for ( const side of BADGE_SIDES ) {
+            if ( sides.includes(side) ) {
+                node.setAttribute(`badge${side}`, '0');
+            } else {
+                node.removeAttribute(`badge${side}`);
+            }
+        }
+    }
+
+    setBadgePosition(position) {
+        if ( BADGE_POSITIONS.has(position) === false ) {
+            throw new ExtensionError(`Invalid badge position: ${position}`);
+        }
+        this.badgePosition = position;
+        this.refresh();
     }
 
     // A change for `tabId` shows where the tab is selected; a change of
@@ -937,6 +985,13 @@ const BrowserAction = class {
             getBadgeBackgroundColor: getter('badgeBackgroundColor', rgbaOf),
             setBadgeTextColor: setter('badgeTextColor', d => nullOr(d.color, cssColorOf)),
             getBadgeTextColor: getter('badgeTextColor', rgbaOf),
+            // Not Firefox's, where the browser decides: the corner of the
+            // icon the badge sits on, for every tab ({ position: 'top-left',
+            // 'top-right', 'bottom-left' or 'bottom-right' }).
+            setBadgePosition: apiAsync((context, details) => {
+                this.setBadgePosition(checked(details).position);
+            }),
+            getBadgePosition: apiAsync(( ) => this.badgePosition),
             enable: enabler(true),
             disable: enabler(false),
             isEnabled: getter('enabled'),

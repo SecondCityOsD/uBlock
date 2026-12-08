@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+
+<!-- [uBlock-UXP] The toolbar button's binding: the toolkit's
+     toolbarbutton-badged (chrome://global/content/bindings/toolbarbutton.xml,
+     UXP), whose badge sits at the top end of the icon (top="0" end="0").
+     Here the button says which corner: the badge's stack offsets come from
+     its badgetop, badgebottom, badgeleft and badgeright attributes (see
+     BrowserAction in api-ui.js). As attributes of the button, they hold when
+     the binding is built again, whenever the button moves (customizing, the
+     overflow menu): offsets set on the badge itself would go back to the
+     toolkit's. -->
+
+<bindings id="ublockUXPButtonBindings"
+   xmlns="http://www.mozilla.org/xbl"
+   xmlns:xul="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+   xmlns:xbl="http://www.mozilla.org/xbl">
+
+  <binding id="toolbarbutton-badged"
+           extends="chrome://global/content/bindings/toolbarbutton.xml#toolbarbutton">
+    <content>
+      <children includes="observes|template|menupopup|panel|tooltip"/>
+      <xul:stack class="toolbarbutton-badge-stack">
+        <xul:image class="toolbarbutton-icon" xbl:inherits="validate,src=image,label,consumeanchor"/>
+        <xul:label class="toolbarbutton-badge" crop="none"
+                   xbl:inherits="value=badge,top=badgetop,bottom=badgebottom,left=badgeleft,right=badgeright"/>
+      </xul:stack>
+      <xul:label class="toolbarbutton-text" crop="right" flex="1"
+                 xbl:inherits="value=label,accesskey,crop,wrap"/>
+      <xul:label class="toolbarbutton-multiline-text" flex="1"
+                 xbl:inherits="xbl:text=label,accesskey,wrap"/>
+    </content>
+  </binding>
+
+</bindings>

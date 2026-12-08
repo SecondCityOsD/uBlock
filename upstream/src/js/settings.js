@@ -206,6 +206,12 @@ function synchronizeDOM() {
         'advancedUser',
         qs$('[data-setting-name="advancedUserEnabled"]').checked === true
     );
+    // [uBlock-UXP] The badge's corner, while there is a badge.
+    dom.attr(
+        '[data-setting-name="iconBadgePosition"]',
+        'disabled',
+        qs$('[data-setting-name="showIconBadge"]').checked ? null : ''
+    );
 }
 
 /******************************************************************************/

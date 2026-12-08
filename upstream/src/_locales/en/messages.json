@@ -1348,6 +1348,26 @@
     "message": "Keep all enabled",
     "description": "[uBlock-UXP] Button of the notice: keeps the other ad blockers enabled; the notice won't show again for them"
   },
+  "uxpIconBadgePositionLabel": {
+    "message": "Position of the number on the icon",
+    "description": "[uBlock-UXP] Tooltip and accessible name of the drop-down beside 'Show the number of blocked requests on the icon' in Settings"
+  },
+  "uxpIconBadgeTopLeft": {
+    "message": "Top left",
+    "description": "[uBlock-UXP] Settings: the number on the icon's top left corner"
+  },
+  "uxpIconBadgeTopRight": {
+    "message": "Top right",
+    "description": "[uBlock-UXP] Settings: the number on the icon's top right corner"
+  },
+  "uxpIconBadgeBottomLeft": {
+    "message": "Bottom left",
+    "description": "[uBlock-UXP] Settings: the number on the icon's bottom left corner"
+  },
+  "uxpIconBadgeBottomRight": {
+    "message": "Bottom right",
+    "description": "[uBlock-UXP] Settings: the number on the icon's bottom right corner"
+  },
   "dummy": {
     "message": "This entry must be the last one",
     "description": "so we dont need to deal with comma for last entry"

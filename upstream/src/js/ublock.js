@@ -62,6 +62,22 @@ import µb from './background.js';
 
 /******************************************************************************/
 
+// [uBlock-UXP] The corner of the toolbar icon its badge sits on, as Settings
+// sets it: browserAction.setBadgePosition() of the port's runtime
+// (platform/uxp/modules/api-ui.js). Firefox has no such call: there the
+// browser decides. At launch (start.js) and on change.
+const iconBadgePositions = new Set([ 'top-left', 'top-right', 'bottom-left', 'bottom-right' ]);
+
+µb.applyIconBadgePosition = function() {
+    let position = this.userSettings.iconBadgePosition;
+    if ( iconBadgePositions.has(position) === false ) {
+        position = this.userSettingsDefault.iconBadgePosition;
+    }
+    browser.browserAction.setBadgePosition({ position }).catch(( ) => { });
+};
+
+/******************************************************************************/
+
 µb.changeUserSettings = function(name, value) {
     let us = this.userSettings;
 
@@ -89,6 +105,12 @@ import µb from './background.js';
             value = parseInt(value, 10) || 0;
         }
         value = Math.ceil(Math.max(value, 0));
+        break;
+    // [uBlock-UXP] One of the four corners, or no change.
+    case 'iconBadgePosition':
+        if ( iconBadgePositions.has(value) === false ) {
+            value = us.iconBadgePosition;
+        }
         break;
     default:
         break;
@@ -122,6 +144,10 @@ import µb from './background.js';
         break;
     case 'contextMenuEnabled':
         contextMenu.update(null);
+        break;
+    // [uBlock-UXP]
+    case 'iconBadgePosition':
+        this.applyIconBadgePosition();
         break;
     case 'hyperlinkAuditingDisabled':
         if ( this.privacySettingsSupported ) {

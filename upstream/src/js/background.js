@@ -109,6 +109,9 @@ const userSettingsDefault = {
     collapseBlocked: true,
     colorBlindFriendly: false,
     contextMenuEnabled: true,
+    // [uBlock-UXP] The corner of the toolbar icon its badge sits on: see
+    // µb.applyIconBadgePosition() in ublock.js.
+    iconBadgePosition: 'top-right',
     uiAccentCustom: false,
     uiAccentCustom0: '#aca0f7',
     uiTheme: 'auto',

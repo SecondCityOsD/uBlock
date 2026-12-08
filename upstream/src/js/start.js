@@ -208,6 +208,9 @@ const onUserSettingsReady = fetched => {
 
     fromFetch(µb.userSettings, fetched);
 
+    // [uBlock-UXP] Where the toolbar icon's badge sits.
+    µb.applyIconBadgePosition();
+
     if ( µb.privacySettingsSupported ) {
         vAPI.browserSettings.set({
             'hyperlinkAuditing': !µb.userSettings.hyperlinkAuditingDisabled,
