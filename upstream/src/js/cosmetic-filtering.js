@@ -742,9 +742,11 @@ CosmeticFilteringEngine.prototype.cssRuleFromProcedural = function(pfilter) {
 // has. So all pages get all of them, before anything of theirs shows, and
 // nothing looks at the pages. Apart:
 // - excepted: those which a filter list excepts on some sites, or which a
-//   :style() filter may show on some sites. A sheet of their own, shared by
-//   all pages but those of these sites, which get theirs with their specific
-//   filters.
+//   :style() filter may show on some sites, and the highly generic ones
+//   (`[id^="div-gpt-ad"]`, which uBO gives each page with its specific
+//   filters: 500 selectors, ~0.2 MB a page, sheet and rules). A sheet of
+//   their own, shared by all pages but those of these sites, which get
+//   theirs with their specific filters, as before.
 // - searching: those whose last part UXP can't file: it would test them
 //   against every element (`#cmdTextDisplay ~ *`: against every sibling of
 //   every element). Looked up once a page has the key they need.
@@ -822,14 +824,21 @@ CosmeticFilteringEngine.prototype.sharedGenerics = function() {
             }
         }
     }
+    const highly = [];
+    for ( const entry of Object.values(this.highlyGeneric) ) {
+        for ( const selector of entry.dict ) {
+            if ( exceptedEverywhere.has(selector) ) { continue; }
+            highly.push(selector);
+        }
+    }
 
     const names = [];
     if ( simple.length !== 0 || others.length !== 0 ) {
         names.push(uxp.registerSheet(cssFrom(simple, others)));
     }
-    const excepted = new Set([ ...simpleExcepted, ...othersExcepted ]);
+    const excepted = new Set([ ...simpleExcepted, ...othersExcepted, ...highly ]);
     const exceptedName = excepted.size !== 0
-        ? uxp.registerSheet(cssFrom(simpleExcepted, othersExcepted))
+        ? uxp.registerSheet(cssFrom(simpleExcepted, [ ...othersExcepted, ...highly ]))
         : '';
     this.shared = {
         names,
@@ -837,19 +846,21 @@ CosmeticFilteringEngine.prototype.sharedGenerics = function() {
         searching,
         // What to insert in a page: names of shared sheets and, on a site
         // which has filters about some of the excepted ones, a sheet of its
-        // own -- at the user level, as its other filters are. The comment it
-        // ends with keeps it out of what DOMFilterer.explodeCSS() reports, as
-        // the names are (see resolve() in contentscript.js).
+        // own -- at the user level, as its other filters are, the highly
+        // generic ones as uBO writes them. The comment it ends with keeps it
+        // out of what DOMFilterer.explodeCSS() reports, as the names are (see
+        // resolve() in contentscript.js).
         sheetsFor: (exceptions, hasShowing) => {
             if ( exceptedName === '' ) { return names; }
             const own = hasShowing || exceptions.some(s => excepted.has(s));
             if ( own === false ) { return [ ...names, exceptedName ]; }
             const set = new Set(exceptions);
             const isKept = s => set.has(s) === false;
-            const css = cssFrom(
-                simpleExcepted.filter(isKept),
-                othersExcepted.filter(isKept)
-            );
+            const css = [
+                cssFrom(simpleExcepted.filter(isKept), othersExcepted.filter(isKept)),
+                ...this.highlyGenericOf(exceptions).css,
+            ].filter(s => s !== '').join('\n');
+            if ( css === '' ) { return names; }
             return [ ...names, css + '\n/* excepted */' ];
         },
     };
@@ -866,9 +877,59 @@ CosmeticFilteringEngine.prototype.unshareGenerics = function() {
     }
 };
 
+// [uBlock-UXP] The highly generic filters of a page, but those it excepts:
+// for its own sheet, or for the features which list what the shared sheets
+// hide in it (resolve() in contentscript.js).
+// A most-recent-used cache is used to skip computing the resulting set
+//   of high generics for a given set of exceptions.
+// The resulting set of high generics is stored as a string, ready to
+//   be used as-is by the content script. The string is stored
+//   indirectly in the mru cache: this is to prevent duplication of the
+//   string in memory, which I have observed occurs when the string is
+//   stored directly as a value in a Map.
+CosmeticFilteringEngine.prototype.highlyGenericOf = function(exceptions) {
+    const out = { css: [], excepted: [] };
+    const exceptionSetHash = exceptions.join();
+    for ( const key in this.highlyGeneric ) {
+        const entry = this.highlyGeneric[key];
+        let str = entry.mru.lookup(exceptionSetHash);
+        if ( str === undefined ) {
+            str = { s: entry.str, excepted: [] };
+            let genericSet = entry.dict;
+            let hit = false;
+            for ( const exception of exceptions ) {
+                if ( (hit = genericSet.has(exception)) ) { break; }
+            }
+            if ( hit ) {
+                genericSet = new Set(entry.dict);
+                for ( const exception of exceptions ) {
+                    if ( genericSet.delete(exception) ) {
+                        str.excepted.push(exception);
+                    }
+                }
+                str.s = Array.from(genericSet).join(',\n');
+            }
+            entry.mru.add(exceptionSetHash, str);
+        }
+        if ( str.excepted.length !== 0 ) {
+            out.excepted.push(...str.excepted);
+        }
+        if ( str.s.length !== 0 ) {
+            out.css.push(`${str.s}\n{display:none!important;}`);
+        }
+    }
+    return out;
+};
+
 /******************************************************************************/
 
 CosmeticFilteringEngine.prototype.retrieveGenericSelectors = function(request) {
+    // [uBlock-UXP] Asked for the highly generic filters which the shared
+    // sheets hide in a page
+    if ( request.highlyGeneric === true ) {
+        const exceptions = Array.isArray(request.exceptions) ? request.exceptions : [];
+        return { injectedCSS: this.highlyGenericOf(exceptions).css.join('\n\n'), excepted: [] };
+    }
     if ( this.lowlyGeneric.size === 0 ) { return; }
     if ( Array.isArray(request.hashes) === false ) { return; }
     if ( request.hashes.length === 0 ) { return; }
@@ -1041,43 +1102,23 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
         }
     }
 
+    // [uBlock-UXP] The generic filters, as shared sheets. Not while the logger
+    // is open: it needs to know which ones a page has.
+    const shared =
+        options.noGenericCosmeticFiltering !== true &&
+        options.dontInject !== true &&
+        request.tabId !== undefined &&
+        logger.enabled !== true
+            ? this.sharedGenerics()
+            : undefined;
+
     // Highly generic cosmetic filters: sent once along with specific ones.
-    // A most-recent-used cache is used to skip computing the resulting set
-    //   of high generics for a given set of exceptions.
-    // The resulting set of high generics is stored as a string, ready to
-    //   be used as-is by the content script. The string is stored
-    //   indirectly in the mru cache: this is to prevent duplication of the
-    //   string in memory, which I have observed occurs when the string is
-    //   stored directly as a value in a Map.
+    // [uBlock-UXP] Unless they are in the shared sheets.
     if ( options.noGenericCosmeticFiltering !== true ) {
-        const exceptionSetHash = out.exceptionFilters.join();
-        for ( const key in this.highlyGeneric ) {
-            const entry = this.highlyGeneric[key];
-            let str = entry.mru.lookup(exceptionSetHash);
-            if ( str === undefined ) {
-                str = { s: entry.str, excepted: [] };
-                let genericSet = entry.dict;
-                let hit = false;
-                for ( const exception of exceptionSet ) {
-                    if ( (hit = genericSet.has(exception)) ) { break; }
-                }
-                if ( hit ) {
-                    genericSet = new Set(entry.dict);
-                    for ( const exception of exceptionSet ) {
-                        if ( genericSet.delete(exception) ) {
-                            str.excepted.push(exception);
-                        }
-                    }
-                    str.s = Array.from(genericSet).join(',\n');
-                }
-                entry.mru.add(exceptionSetHash, str);
-            }
-            if ( str.excepted.length !== 0 ) {
-                out.exceptedFilters.push(...str.excepted);
-            }
-            if ( str.s.length !== 0 ) {
-                injectedCSS.push(`${str.s}\n{display:none!important;}`);
-            }
+        const highly = this.highlyGenericOf(out.exceptionFilters);
+        out.exceptedFilters.push(...highly.excepted);
+        if ( shared === undefined ) {
+            injectedCSS.push(...highly.css);
         }
     }
 
@@ -1088,23 +1129,17 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
         runAt: 'document_start',
     };
 
-    // [uBlock-UXP] The generic filters, as shared sheets. Not while the logger
-    // is open: it needs to know which ones a page has.
-    if (
-        options.noGenericCosmeticFiltering !== true &&
-        options.dontInject !== true &&
-        request.tabId !== undefined &&
-        logger.enabled !== true
-    ) {
-        const shared = this.sharedGenerics();
-        if ( shared !== undefined ) {
-            out.sharedSheets = shared.sheetsFor(out.exceptionFilters, hasShowing);
-            for ( const code of out.sharedSheets ) {
-                details.code = code;
-                vAPI.tabs.insertCSS(request.tabId, details);
-            }
-            out.searching = Array.from(shared.searching.values());
+    // Without a survey, the surveyor only watches for the keys of the
+    // `searching` ones and answers resolve(): a site's cache entry which
+    // disabled the survey (while the logger was open) no longer applies.
+    if ( shared !== undefined ) {
+        out.disableSurveyor = false;
+        out.sharedSheets = shared.sheetsFor(out.exceptionFilters, hasShowing);
+        for ( const code of out.sharedSheets ) {
+            details.code = code;
+            vAPI.tabs.insertCSS(request.tabId, details);
         }
+        out.searching = Array.from(shared.searching.values());
     }
 
     // Inject all declarative-based filters as a single stylesheet.

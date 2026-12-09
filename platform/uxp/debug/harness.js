@@ -1130,6 +1130,8 @@ const COSMETIC_HOST = 'uxp-cosmetic.test';
 const COSMETIC_FILTERS = [
     `${COSMETIC_HOST}##.uxp-ad`,
     '##.uxp-generic-ad',
+    // Highly generic: neither a class nor an id.
+    '##[data-uxp-high-generic-ad]',
     `${COSMETIC_HOST}##.uxp-proc:has-text(sponsored)`,
     `${COSMETIC_HOST}##+js(set-constant, uxpScriptletValue, true)`,
     `${COSMETIC_HOST}##+js(set, uxpPlayer.adPlacements, undefined)`,
@@ -1174,7 +1176,7 @@ const cosmeticRoutes = function(path) {
         type: 'text/html; charset=utf-8',
         headers: nonce !== '' ? [ `Content-Security-Policy: script-src 'nonce-${nonce}'` ] : [],
         body: `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
-<style>.uxp-ad, .uxp-generic-ad, .uxp-proc, .uxp-ok { display: block !important; }</style>
+<style>.uxp-ad, .uxp-generic-ad, [data-uxp-high-generic-ad], .uxp-proc, .uxp-ok { display: block !important; }</style>
 <script${nonce !== '' ? ` nonce="${nonce}"` : ''}>${SCRIPTLET_RECORDER}</script>
 </head><body>${body}</body></html>`,
     });
@@ -1184,6 +1186,7 @@ const cosmeticRoutes = function(path) {
         return html('uxp-cosmetic', `<div id="ok" class="uxp-ok">ok</div>
 ${ad}
 <div id="generic" class="uxp-generic-ad">ad</div>
+<div id="highGeneric" data-uxp-high-generic-ad>ad</div>
 <div id="procedural" class="uxp-proc">sponsored</div>
 <div id="procOk" class="uxp-proc">article</div>
 <iframe id="frame" src="/cosmetic-frame.html"></iframe>
@@ -1245,6 +1248,8 @@ const COSMETIC_EXPECTED = {
         specific: 'hidden',
         generic: 'hidden',
         genericBy: 'shared sheet',
+        highGeneric: 'hidden',
+        highGenericBy: 'shared sheet',
         procedural: 'hidden',
         proceduralOther: 'shown',
         ...SCRIPTLETS_EXPECTED,
@@ -1300,6 +1305,8 @@ const cosmeticState = function(doc) {
             specific: display(doc, 'specific'),
             generic: display(doc, 'generic'),
             genericBy: hidingSheetOf(doc, 'generic'),
+            highGeneric: display(doc, 'highGeneric'),
+            highGenericBy: hidingSheetOf(doc, 'highGeneric'),
             procedural: display(doc, 'procedural'),
             proceduralOther: display(doc, 'procOk'),
             ...scriptlets(doc),

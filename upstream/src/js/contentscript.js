@@ -1224,9 +1224,19 @@ vAPI.DOMFilterer = class {
 
     // [uBlock-UXP] For the features which need to know the generic filters a
     // page has, in the logger's, the popup panel's and the reporter's scripts:
-    // surveyed when they ask.
+    // surveyed when they ask. The highly generic ones are all in the shared
+    // sheets, or in the page's own with the excepted ones: asked for once.
+    let highlyGeneric;
     const resolve = async ( ) => {
         if ( domObserver !== undefined || domFilterer === undefined ) { return; }
+        highlyGeneric ??= self.vAPI.messaging.send('contentscript', {
+            what: 'retrieveGenericCosmeticSelectors',
+            exceptions: domFilterer.exceptions,
+            highlyGeneric: true,
+        }).then(response => {
+            domFilterer.addCSS(response?.result?.injectedCSS);
+        });
+        await highlyGeneric;
         const ask = async safeOnly => {
             if ( newHashes.size === 0 ) { return; }
             const hashes = Array.from(newHashes);
@@ -1368,12 +1378,14 @@ vAPI.DOMFilterer = class {
             vAPI.userStylesheet.apply();
         }
 
-        // [uBlock-UXP] The names of shared sheets stand for their text
-        if ( vAPI.domSurveyor && Array.isArray(cfeDetails.sharedSheets) ) {
+        // [uBlock-UXP] The names of shared sheets stand for their text: the
+        // filterer takes them out and puts them back as it does sheets (the
+        // switch for cosmetic filtering), surveyor or not.
+        if ( vAPI.domFilterer && Array.isArray(cfeDetails.sharedSheets) ) {
             for ( const name of cfeDetails.sharedSheets ) {
                 vAPI.domFilterer.addCSS(name);
             }
-            vAPI.domSurveyor.watch(cfeDetails);
+            vAPI.domSurveyor?.watch(cfeDetails);
         } else if ( vAPI.domSurveyor ) {
             if ( Array.isArray(cfeDetails.genericCosmeticHashes) ) {
                 vAPI.domSurveyor.addHashes(cfeDetails.genericCosmeticHashes);
