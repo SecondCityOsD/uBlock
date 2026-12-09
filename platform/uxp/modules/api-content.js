@@ -153,10 +153,15 @@ const urlToMatch = function(urls, matchAboutBlank, matchOriginAsFallback = false
     return matchAboutBlank ? urls.aboutBlankURL : null;
 };
 
-// Script results reach the caller structured-cloned, as in Firefox.
+// Script results reach the caller structured-cloned, as in Firefox; a
+// Promise's, once settled.
 const resultOf = function(frame, value) {
     if ( typeof value === 'function' || typeof value === 'symbol' ) {
         throw new ExtensionError(NOT_CLONEABLE);
+    }
+    const waived = Cu.waiveXrays(value);
+    if ( waived !== null && typeof waived === 'object' && typeof waived.then === 'function' ) {
+        return frame.awaitPage(value);
     }
     try {
         return frame.cloneIn(value);
@@ -171,10 +176,10 @@ const resultOf = function(frame, value) {
 // list -- not at the user level, whose list differs from site to site (uBO's
 // own filters of each).
 // Read from a blob: URL, revoked once read: a data: URL would keep the text
-// twice more for as long as the sheet lives, in its URI's spec and in ours.
-// Removed by its URI object (`sheetURI`): a blob: URI made after the
-// revocation lacks the blob's principal, and Gecko's sheet lookup then finds
-// no equal URI.
+// twice more for as long as the sheet lives, in its URI's spec and in ours
+// (uBO's generic filters: about 1 MB). Removed by its URI object (`sheetURI`):
+// a blob: URI made after the revocation lacks the blob's principal, and
+// Gecko's sheet lookup then finds no equal URI.
 const agentSheetOf = function(css) {
     const uri = URL.createObjectURL(new Blob([ css ], { type: 'text/css;charset=utf-8' }));
     const service = Cc['@mozilla.org/content/style-sheet-service;1']
@@ -198,6 +203,59 @@ const removeSheetFrom = function(utils, sheet) {
         utils.removeSheet(sheet.sheetURI, sheet.type);
     } else {
         utils.removeSheetUsingURIString(sheet.uri, sheet.type);
+    }
+};
+
+/******************************************************************************/
+
+// Sheets which all documents share (browser.uxp.registerSheet(), not
+// WebExtension API): agent sheets (see agentSheetOf()). uBO's generic
+// filters, 13,000 selectors and more: given by their text, they would be
+// parsed and filed for each document (and at the user level, filed for each
+// even as one object: 3 MB a document).
+//
+// A sheet is known by a name, a CSS comment, which insertCSS() and
+// removeCSS() take as their `code`: it stands for the sheet wherever uBO
+// passes the text of one around.
+
+const SharedSheets = class {
+    constructor(scripts) {
+        this.scripts = scripts;
+        this.sheets = new Map();
+        this.retired = new Set();
+        this.serial = 0;
+    }
+
+    register(css) {
+        if ( typeof css !== 'string' ) {
+            throw new ExtensionError('Missing style sheet text');
+        }
+        const name = `/* shared sheet ${++this.serial} */`;
+        this.sheets.set(name, agentSheetOf(name + css));
+        this.forgetRetired();
+        return name;
+    }
+
+    // Documents keep the sheet they have, and can still be told to remove it
+    // (or to add it back) by its name, until none has it.
+    unregister(name) {
+        if ( this.sheets.has(name) === false ) { return; }
+        this.retired.add(name);
+        this.forgetRetired();
+    }
+
+    forgetRetired() {
+        if ( this.retired.size === 0 ) { return; }
+        const held = this.scripts.sheetsInUse();
+        for ( const name of this.retired ) {
+            if ( held.has(this.sheets.get(name)) ) { continue; }
+            this.retired.delete(name);
+            this.sheets.delete(name);
+        }
+    }
+
+    get(name) {
+        return this.sheets.get(name);
     }
 };
 
@@ -830,6 +888,7 @@ const ContentScripts = class {
         this.tracker = extension.tabTracker;
         this.messaging = extension.messaging;
         this.sources = new Sources(extension);
+        this.sharedSheets = new SharedSheets(this);
         const root = extension.getURL('');
         this.declared = (extension.manifest.content_scripts || []).map(entry =>
             new ContentScript(this.sources, {
@@ -1102,12 +1161,27 @@ const ContentScripts = class {
         ));
     }
 
-    async insertCSS(context, args) {
-        const [ tabId, details ] = tabIdAndDetails(args);
-        const sheet = this.sources.sheetOf(
+    // A shared sheet's name stands for it (see SharedSheets).
+    sheetOf(context, details) {
+        return this.sharedSheets.get(details.code) || this.sources.sheetOf(
             this.sources.resolve(details, context.url),
             checkCSSOrigin(details.cssOrigin)
         );
+    }
+
+    // The sheets documents have.
+    sheetsInUse() {
+        const out = new Set();
+        for ( const context of this.extension.contexts.values() ) {
+            if ( context.isContentScript === false ) { continue; }
+            for ( const sheet of context.sheets ) { out.add(sheet); }
+        }
+        return out;
+    }
+
+    async insertCSS(context, args) {
+        const [ tabId, details ] = tabIdAndDetails(args);
+        const sheet = this.sheetOf(context, details);
         const runAt = checkRunAt(details.runAt);
         const tab = await this.tabInNextTask(context, tabId, nextMicrotask);
         await Promise.all(this.targetsOf(tab, details).map(win =>
@@ -1117,10 +1191,7 @@ const ContentScripts = class {
 
     async removeCSS(context, args) {
         const [ tabId, details ] = tabIdAndDetails(args);
-        const sheet = this.sources.sheetOf(
-            this.sources.resolve(details, context.url),
-            checkCSSOrigin(details.cssOrigin)
-        );
+        const sheet = this.sheetOf(context, details);
         const tab = await this.tabInNextTask(context, tabId, nextMicrotask);
         for ( const win of this.targetsOf(tab, details) ) {
             const frame = this.existingContext(win);
@@ -1226,6 +1297,8 @@ const createContentAPIs = function(extension) {
         // Not WebExtension API: what UXP offers besides.
         uxp: {
             onElementLoad: scripts.elementLoads.onElementLoad,
+            registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),
+            unregisterSheet: apiSync((context, name) => { scripts.sharedSheets.unregister(name); }),
         },
     };
 

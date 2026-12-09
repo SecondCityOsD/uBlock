@@ -1191,7 +1191,73 @@ vAPI.DOMFilterer = class {
         }
     };
 
-    self.vAPI.domSurveyor = { start, addHashes };
+    // [uBlock-UXP] The generic filters are in style sheets which pages share
+    // (see sharedGenerics() in cosmetic-filtering.js): nothing to survey, but
+    // for the few filters which are only added to a page once it has the key
+    // they need.
+    const watch = details => {
+        if ( Boolean(self.vAPI?.domFilterer) === false ) { return; }
+        hostname = details.hostname;
+        domFilterer = vAPI.domFilterer;
+        let searching = details.searching;
+        if ( Array.isArray(searching) === false || searching.length === 0 ) { return; }
+        const onDomChanged = ( ) => {
+            const found = searching.filter(a => document.querySelector(a.key) !== null);
+            if ( found.length === 0 ) { return; }
+            searching = searching.filter(a => found.includes(a) === false);
+            if ( searching.length === 0 ) {
+                vAPI.domWatcher.removeListener(listener);
+            }
+            self.vAPI.messaging.send('contentscript', {
+                what: 'retrieveGenericCosmeticSelectors',
+                hostname,
+                hashes: found.map(a => a.hash),
+                exceptions: domFilterer.exceptions,
+                searchingOnly: true,
+            }).then(response => {
+                domFilterer.addCSS(response?.result?.injectedCSS);
+            });
+        };
+        const listener = { onDOMCreated: onDomChanged, onDOMChanged: onDomChanged };
+        vAPI.domWatcher.addListener(listener);
+    };
+
+    // [uBlock-UXP] For the features which need to know the generic filters a
+    // page has, in the logger's, the popup panel's and the reporter's scripts:
+    // surveyed when they ask.
+    const resolve = async ( ) => {
+        if ( domObserver !== undefined || domFilterer === undefined ) { return; }
+        const ask = async safeOnly => {
+            if ( newHashes.size === 0 ) { return; }
+            const hashes = Array.from(newHashes);
+            newHashes.clear();
+            const response = await self.vAPI.messaging.send('contentscript', {
+                what: 'retrieveGenericCosmeticSelectors',
+                hostname,
+                hashes,
+                exceptions: domFilterer.exceptions,
+                safeOnly,
+                dontInject: true,
+            });
+            const result = response?.result;
+            if ( Boolean(result) === false ) { return; }
+            domFilterer.addCSS(result.injectedCSS);
+            domFilterer.exceptCSSRules(result.excepted || []);
+        };
+        for ( const node of [ document.documentElement, document.body ] ) {
+            if ( node === null ) { continue; }
+            idFromNode(node);
+            classesFromNode(node);
+        }
+        await ask(true);
+        for ( const node of qsa(document, '[id],[class]') ) {
+            idFromNode(node);
+            classesFromNode(node);
+        }
+        await ask(false);
+    };
+
+    self.vAPI.domSurveyor = { start, addHashes, watch, resolve };
 }
 
 /******************************************************************************/
@@ -1302,7 +1368,13 @@ vAPI.DOMFilterer = class {
             vAPI.userStylesheet.apply();
         }
 
-        if ( vAPI.domSurveyor ) {
+        // [uBlock-UXP] The names of shared sheets stand for their text
+        if ( vAPI.domSurveyor && Array.isArray(cfeDetails.sharedSheets) ) {
+            for ( const name of cfeDetails.sharedSheets ) {
+                vAPI.domFilterer.addCSS(name);
+            }
+            vAPI.domSurveyor.watch(cfeDetails);
+        } else if ( vAPI.domSurveyor ) {
             if ( Array.isArray(cfeDetails.genericCosmeticHashes) ) {
                 vAPI.domSurveyor.addHashes(cfeDetails.genericCosmeticHashes);
             }

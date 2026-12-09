@@ -893,6 +893,9 @@ if ( inspectorFrame instanceof HTMLIFrameElement === false ) {
     return shutdownInspector();
 }
 
+// [uBlock-UXP] The generic filters of the shared sheets
+await vAPI.domSurveyor?.resolve();
+
 startInspector();
 
 /******************************************************************************/

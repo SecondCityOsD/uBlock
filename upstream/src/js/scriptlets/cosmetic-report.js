@@ -21,7 +21,7 @@
 
 /******************************************************************************/
 
-(( ) => {
+(async ( ) => {
 // >>>>>>>> start of private namespace
 
 /******************************************************************************/
@@ -65,6 +65,9 @@ const safeGroupSelectors = selectors => {
             : s;
     }).join(',\n');
 };
+
+// [uBlock-UXP] The generic filters of the shared sheets
+await vAPI.domSurveyor?.resolve();
 
 const allSelectors = vAPI.domFilterer.getAllSelectors();
 const matchedSelectors = [];

@@ -1244,6 +1244,7 @@ const COSMETIC_EXPECTED = {
         ok: 'shown',
         specific: 'hidden',
         generic: 'hidden',
+        genericBy: 'shared sheet',
         procedural: 'hidden',
         proceduralOther: 'shown',
         ...SCRIPTLETS_EXPECTED,
@@ -1253,6 +1254,27 @@ const COSMETIC_EXPECTED = {
     cspFrame: { ...SCRIPTLETS_EXPECTED },
     aboutBlankWritten: { specific: 'hidden' },
     aboutBlankDOM: { specific: 'hidden' },
+};
+
+// Where the rule hiding an element is: uBO's generic filters are in sheets
+// all pages share (see SharedSheets in api-content.js), which a document has
+// as they are, named by a comment.
+const hidingSheetOf = function(doc, id) {
+    const el = doc && doc.getElementById(id);
+    if ( !el ) { return 'missing'; }
+    const inspector = Cc['@mozilla.org/inspector/dom-utils;1'].getService(Ci.inIDOMUtils);
+    const rules = inspector.getCSSStyleRules(el);
+    let out = 'none';
+    for ( let i = 0; rules && i < rules.Count(); i++ ) {
+        const rule = rules.GetElementAt(i).QueryInterface(Ci.nsIDOMCSSStyleRule);
+        if ( /display:\s*none/.test(rule.cssText) === false ) { continue; }
+        // Only the layer's preloaded agent sheets have a blob: address
+        // (agentSheetOf(), api-content.js).
+        const sheet = rule.parentStyleSheet;
+        if ( sheet && /^blob:/.test(sheet.href || '') ) { return 'shared sheet'; }
+        out = 'own sheet';
+    }
+    return out;
 };
 
 const cosmeticState = function(doc) {
@@ -1277,6 +1299,7 @@ const cosmeticState = function(doc) {
             ok: display(doc, 'ok'),
             specific: display(doc, 'specific'),
             generic: display(doc, 'generic'),
+            genericBy: hidingSheetOf(doc, 'generic'),
             procedural: display(doc, 'procedural'),
             proceduralOther: display(doc, 'procOk'),
             ...scriptlets(doc),
@@ -1298,11 +1321,15 @@ const API_EXPECTED = {
     // The page, its frame, its CSP frame, its two about:blank frames.
     executeScriptAllFrames: 5,
     executeScriptFile: { value: [ false ] },
+    // A Promise's settled value, as in Firefox.
+    executeScriptPromise: { value: [ 42 ] },
     sendMessageNoReceiver: { error: 'Could not establish connection. Receiving end does not exist.' },
     get sendMessage() { return { value: { echo: 42, senderId: addonData.id } }; },
     connect: { value: { echo: 7, name: 'uxp-test' } },
     insertCSS: 'none',
     removeCSS: 'block',
+    insertSharedCSS: 'none',
+    removeSharedCSS: 'block',
     callback: '1 tab(s)',
     callbackLastError: { tab: 'undefined', lastError: 'Invalid tab ID: -1' },
     lastErrorAfterCallback: 'undefined',
@@ -1364,6 +1391,9 @@ const checkContentAPIs = async function(bgWindow, tabId, doc) {
     out.executeScriptFile = await call('tabs.executeScript', tabId, {
         file: '/js/scriptlets/should-inject-contentscript.js',
     });
+    out.executeScriptPromise = await call('tabs.executeScript', tabId, {
+        code: 'new Promise(resolve => { setTimeout(( ) => { resolve(42); }, 10); })',
+    });
     out.sendMessageNoReceiver = await call('tabs.sendMessage', tabId, { ping: 1 });
     await call('tabs.executeScript', tabId, { code: `
         browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1395,6 +1425,13 @@ const checkContentAPIs = async function(bgWindow, tabId, doc) {
     out.insertCSS = okDisplay();
     await call('tabs.removeCSS', tabId, css);
     out.removeCSS = okDisplay();
+    // The same, from a shared sheet (uxp.registerSheet()), named in `code`.
+    const shared = { code: page.browser.uxp.registerSheet('#ok { display: none !important; }') };
+    await call('tabs.insertCSS', tabId, shared);
+    out.insertSharedCSS = okDisplay();
+    await call('tabs.removeCSS', tabId, shared);
+    out.removeSharedCSS = okDisplay();
+    page.browser.uxp.unregisterSheet(shared.code);
     // Chrome's callback form, and runtime.lastError.
     out.callback = await new Promise(resolve => {
         page.chrome.tabs.query(

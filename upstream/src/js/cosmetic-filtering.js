@@ -223,6 +223,50 @@ const reEscapeSequence = /\\([0-9A-Fa-f]+ |.)/g;
 // Generic filters can only be enforced once the main document is loaded.
 // Specific filers can be enforced before the main document is loaded.
 
+// [uBlock-UXP] Generic filters as style sheets which all pages share (see
+// CosmeticFilteringEngine.prototype.sharedGenerics).
+
+// The last compound of a selector: the part its element has to match, by
+// which UXP files it (id, class, tag, else tested against every element).
+// What is between brackets and parentheses is left out.
+const reEscape = /^\\(?:[0-9a-f]{1,6}\s?|[^]|$)/i;
+
+const subjectOf = selector => {
+    let out = '';
+    let depth = 0;
+    let quote = '';
+    for ( let i = 0; i < selector.length; i++ ) {
+        const c = selector.charAt(i);
+        if ( c === '\\' ) {
+            // `\5f `: a code point, whose space isn't a combinator
+            i += reEscape.exec(selector.slice(i))[0].length - 1;
+            continue;
+        }
+        if ( quote !== '' ) {
+            if ( c === quote ) { quote = ''; }
+            continue;
+        }
+        if ( c === '"' || c === "'" ) { quote = c; continue; }
+        if ( c === '[' || c === '(' ) { depth += 1; continue; }
+        if ( c === ']' || c === ')' ) { depth -= 1; continue; }
+        if ( depth !== 0 ) { continue; }
+        if ( /[\s>+~]/.test(c) ) { out = ''; continue; }
+        out += c;
+    }
+    return out;
+};
+
+const reFiled = /^[a-z]|[.#]/i;
+const reShowingStyle = /\bdisplay\s*:\s*(?!none\b)/;
+const reSelectorTokens = /[.#][\w-]+/g;
+
+const isShowingProcedural = pfilter =>
+    Array.isArray(pfilter.action) &&
+    pfilter.action[0] === 'style' &&
+    reShowingStyle.test(pfilter.action[1]);
+
+/******************************************************************************/
+
 const CosmeticFilteringEngine = function() {
     this.reSimpleHighGeneric = /^(?:[a-z]*\[[^\]]+\]|\S+)$/;
 
@@ -254,6 +298,11 @@ const CosmeticFilteringEngine = function() {
         str: '',
         mru: new MRUCache(16)
     };
+    // [uBlock-UXP] Made when a page first needs them, or before that once
+    // uBO is idle.
+    this.shared = undefined;
+    this.shareTimer = vAPI.defer.create(( ) => { this.sharedGenerics(); });
+
     this.reset();
 };
 
@@ -275,6 +324,7 @@ CosmeticFilteringEngine.prototype.reset = function() {
 
     // low generic cosmetic filters
     this.lowlyGeneric.clear();
+    this.unshareGenerics();
 
     // highly generic selectors sets
     this.highlyGeneric.simple.dict.clear();
@@ -290,6 +340,7 @@ CosmeticFilteringEngine.prototype.reset = function() {
 /******************************************************************************/
 
 CosmeticFilteringEngine.prototype.freeze = function() {
+    this.unshareGenerics();
     this.duplicateBuster.clear();
     this.specificFilters.collectGarbage();
 
@@ -299,6 +350,7 @@ CosmeticFilteringEngine.prototype.freeze = function() {
     this.highlyGeneric.complex.mru.reset();
 
     this.frozen = true;
+    this.shareTimer.onidle(1000, { timeout: 5000 });
 };
 
 /******************************************************************************/
@@ -577,11 +629,13 @@ CosmeticFilteringEngine.prototype.fromSelfie = function(selfie) {
     this.discardedCount = selfie.discardedCount;
     this.specificFilters.fromSelfie(selfie.specificFilters);
     this.lowlyGeneric = selfie.lowlyGeneric;
+    this.unshareGenerics();
     this.highlyGeneric.simple.dict = selfie.highSimpleGenericHideDict;
     this.highlyGeneric.simple.str = selfie.highSimpleGenericHideStr;
     this.highlyGeneric.complex.dict = selfie.highComplexGenericHideDict;
     this.highlyGeneric.complex.str = selfie.highComplexGenericHideStr;
     this.frozen = true;
+    this.shareTimer.onidle(1000, { timeout: 5000 });
 };
 
 /******************************************************************************/
@@ -677,6 +731,143 @@ CosmeticFilteringEngine.prototype.cssRuleFromProcedural = function(pfilter) {
 
 /******************************************************************************/
 
+// [uBlock-UXP] uBO looks at the classes and ids of each page, and injects the
+// generic filters which have them. On UXP, that shows ads until the filters
+// arrive (a page not painted yet gets one animation frame a second, and each
+// message may wait for the HTML parser), and each sheet injected makes the
+// engine restyle the whole page. But UXP's pages can share a sheet, at next to
+// no cost per page (browser.uxp.registerSheet()), and one with all of the
+// generic filters costs a page nothing to speak of: UXP files selectors by
+// the id, class or tag of their last part, and only looks at those an element
+// has. So all pages get all of them, before anything of theirs shows, and
+// nothing looks at the pages. Apart:
+// - excepted: those which a filter list excepts on some sites, or which a
+//   :style() filter may show on some sites. A sheet of their own, shared by
+//   all pages but those of these sites, which get theirs with their specific
+//   filters.
+// - searching: those whose last part UXP can't file: it would test them
+//   against every element (`#cmdTextDisplay ~ *`: against every sibling of
+//   every element). Looked up once a page has the key they need.
+// The agent level is the one with which UXP shares sheets (see SharedSheets in
+// api-content.js).
+
+CosmeticFilteringEngine.prototype.sharedGenerics = function() {
+    if ( this.shared !== undefined ) { return this.shared; }
+    if ( this.frozen !== true || this.lowlyGeneric.size === 0 ) { return; }
+    const { uxp } = browser;
+    if ( uxp === undefined ) { return; }
+
+    // The exceptions of all sites, and those for some sites only
+    const exceptedEverywhere = new Set();
+    const everywhere = new Set();
+    this.specificFilters.retrieveGenerics(everywhere);
+    for ( const s of everywhere ) {
+        if ( s.charCodeAt(0) !== 0x2D /* - */ ) { continue; }
+        exceptedEverywhere.add(s.slice(1));
+    }
+    const exceptedSomewhere = new Set();
+    const shown = new Set();
+    for ( const s of this.specificFilters.strings() ) {
+        if ( s.charCodeAt(0) === 0x2D /* - */ ) {
+            exceptedSomewhere.add(s.slice(1));
+            continue;
+        }
+        if ( s.charCodeAt(1) !== 0x7B /* { */ ) { continue; }
+        if ( s.includes('"style"') === false ) { continue; }
+        if ( s.includes('display') === false ) { continue; }
+        const pfilter = JSON.parse(s.slice(1));
+        if ( isShowingProcedural(pfilter) === false ) { continue; }
+        for ( const token of pfilter.raw.match(reSelectorTokens) || [] ) {
+            shown.add(token);
+        }
+    }
+
+    const ruleFrom = selectors =>
+        `${selectors.join(',\n')}\n{display:none!important;}`;
+    const cssFrom = (simple, others) => {
+        const out = [];
+        // https://github.com/uBlockOrigin/uBlock-issues/issues/1692
+        //   A filter which is but a class or an id is not for html/body.
+        for ( let i = 0; i < simple.length; i += 256 ) {
+            out.push(ruleFrom(
+                simple.slice(i, i + 256).map(s => s + ':not(html):not(body)')
+            ));
+        }
+        // UXP may not know a selector: a rule of its own.
+        for ( const selector of others ) {
+            out.push(ruleFrom([ selector ]));
+        }
+        return out.join('\n');
+    };
+
+    const simple = [], others = [];
+    const simpleExcepted = [], othersExcepted = [];
+    const searching = new Map();
+    for ( const [ hash, selectors ] of this.lowlyGeneric ) {
+        for ( const selector of selectors.split(',\n') ) {
+            if ( exceptedEverywhere.has(selector) ) { continue; }
+            const key = keyFromSelector(selector);
+            const isSimple = selector === key;
+            if ( isSimple === false && reFiled.test(subjectOf(selector)) === false ) {
+                searching.set(selector, {
+                    key: key.charAt(0) + self.CSS.escape(key.slice(1)),
+                    hash,
+                });
+                continue;
+            }
+            if ( exceptedSomewhere.has(selector) || shown.has(key) ) {
+                (isSimple ? simpleExcepted : othersExcepted).push(selector);
+            } else {
+                (isSimple ? simple : others).push(selector);
+            }
+        }
+    }
+
+    const names = [];
+    if ( simple.length !== 0 || others.length !== 0 ) {
+        names.push(uxp.registerSheet(cssFrom(simple, others)));
+    }
+    const excepted = new Set([ ...simpleExcepted, ...othersExcepted ]);
+    const exceptedName = excepted.size !== 0
+        ? uxp.registerSheet(cssFrom(simpleExcepted, othersExcepted))
+        : '';
+    this.shared = {
+        names,
+        exceptedName,
+        searching,
+        // What to insert in a page: names of shared sheets and, on a site
+        // which has filters about some of the excepted ones, a sheet of its
+        // own -- at the user level, as its other filters are. The comment it
+        // ends with keeps it out of what DOMFilterer.explodeCSS() reports, as
+        // the names are (see resolve() in contentscript.js).
+        sheetsFor: (exceptions, hasShowing) => {
+            if ( exceptedName === '' ) { return names; }
+            const own = hasShowing || exceptions.some(s => excepted.has(s));
+            if ( own === false ) { return [ ...names, exceptedName ]; }
+            const set = new Set(exceptions);
+            const isKept = s => set.has(s) === false;
+            const css = cssFrom(
+                simpleExcepted.filter(isKept),
+                othersExcepted.filter(isKept)
+            );
+            return [ ...names, css + '\n/* excepted */' ];
+        },
+    };
+    return this.shared;
+};
+
+CosmeticFilteringEngine.prototype.unshareGenerics = function() {
+    const { shared } = this;
+    if ( shared === undefined ) { return; }
+    this.shared = undefined;
+    for ( const name of [ ...shared.names, shared.exceptedName ] ) {
+        if ( name === '' ) { continue; }
+        browser.uxp.unregisterSheet(name);
+    }
+};
+
+/******************************************************************************/
+
 CosmeticFilteringEngine.prototype.retrieveGenericSelectors = function(request) {
     if ( this.lowlyGeneric.size === 0 ) { return; }
     if ( Array.isArray(request.hashes) === false ) { return; }
@@ -690,6 +881,8 @@ CosmeticFilteringEngine.prototype.retrieveGenericSelectors = function(request) {
         if ( bucket === undefined ) { continue; }
         for ( const selector of bucket.split(',\n') ) {
             if ( safeOnly && selector === keyFromSelector(selector) ) { continue; }
+            // [uBlock-UXP] The others are in the shared sheets
+            if ( request.searchingOnly && this.shared?.searching.has(selector) !== true ) { continue; }
             selectorsSet.add(selector);
         }
         hashes.push(hash);
@@ -710,6 +903,14 @@ CosmeticFilteringEngine.prototype.retrieveGenericSelectors = function(request) {
 
     const out = { injectedCSS: '', excepted, };
     const selectors = Array.from(selectorsSet);
+
+    // [uBlock-UXP] Asked for what the shared sheets hide in the page
+    if ( request.dontInject ) {
+        if ( selectors.length !== 0 ) {
+            out.injectedCSS = `${selectors.join(',\n')}\n{display:none!important;}`;
+        }
+        return out;
+    }
 
     if ( typeof request.hostname === 'string' && request.hostname !== '' ) {
         this.addToSelectorCache({
@@ -761,6 +962,7 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
     };
     const injectedCSS = [];
     const exceptionSet = new Set();
+    let hasShowing = false; // [uBlock-UXP]
 
     if ( options.noSpecificCosmeticFiltering !== true ) {
         // Cached cosmetic filters: these are always declarative.
@@ -828,6 +1030,7 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
                     out.exceptedFilters.push(pfilter.raw);
                     continue;
                 }
+                if ( isShowingProcedural(pfilter) ) { hasShowing = true; }
                 const cssRule = this.cssRuleFromProcedural(pfilter);
                 if ( cssRule === undefined ) { continue; }
                 injectedCSS.push(cssRule);
@@ -884,6 +1087,25 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
         matchAboutBlank: true,
         runAt: 'document_start',
     };
+
+    // [uBlock-UXP] The generic filters, as shared sheets. Not while the logger
+    // is open: it needs to know which ones a page has.
+    if (
+        options.noGenericCosmeticFiltering !== true &&
+        options.dontInject !== true &&
+        request.tabId !== undefined &&
+        logger.enabled !== true
+    ) {
+        const shared = this.sharedGenerics();
+        if ( shared !== undefined ) {
+            out.sharedSheets = shared.sheetsFor(out.exceptionFilters, hasShowing);
+            for ( const code of out.sharedSheets ) {
+                details.code = code;
+                vAPI.tabs.insertCSS(request.tabId, details);
+            }
+            out.searching = Array.from(shared.searching.values());
+        }
+    }
 
     // Inject all declarative-based filters as a single stylesheet.
     if ( injectedCSS.length !== 0 ) {

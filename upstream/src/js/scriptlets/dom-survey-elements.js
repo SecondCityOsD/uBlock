@@ -24,7 +24,7 @@
 // https://github.com/uBlockOrigin/uBlock-issues/issues/756
 //   Keep in mind CPU usage with large DOM and/or filterset.
 
-(( ) => {
+(async ( ) => {
     if ( typeof vAPI !== 'object' ) { return; }
 
     const t0 = Date.now();
@@ -47,6 +47,8 @@
     surveyResults.surveyTime = t0;
 
     if ( isNaN(surveyResults.hiddenElementCount) ) {
+        // [uBlock-UXP] The generic filters of the shared sheets
+        await vAPI.domSurveyor?.resolve();
         surveyResults.hiddenElementCount = (( ) => {
             if ( vAPI.domFilterer instanceof Object === false ) { return 0; }
             const details = vAPI.domFilterer.getAllSelectors(0b11);

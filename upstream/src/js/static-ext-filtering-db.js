@@ -152,6 +152,12 @@ export class StaticExtFilteringHostnameDB {
         }
     }
 
+    // [uBlock-UXP] Every string stored, whatever its target; the first one is
+    // a placeholder.
+    strings() {
+        return this.#strSlots;
+    }
+
     retrieveGenerics(out) {
         let iList = this.#hostnameToStringListMap.get('');
         if ( iList ) { this.#retrieveFromSlot(out, iList); }
