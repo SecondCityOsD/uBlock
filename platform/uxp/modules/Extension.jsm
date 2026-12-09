@@ -36,7 +36,7 @@
           forgetCoreData, PREF_MANAGED_STORAGE, createTabsAPIs,
           createWebRequestAPIs, createContentAPIs, createUIAPIs,
           forgetBrowserUI, createNetworkAPIs, createOtherBlockersNotice */
-/* exported EXPORTED_SYMBOLS, Extension */
+/* exported EXPORTED_SYMBOLS, Extension, dispatchSoon */
 
 'use strict';
 
@@ -102,6 +102,24 @@ var dispatch = function(fn) {
     Services.tm.mainThread.dispatch(( ) => {
         if ( queue.running ) { fn(); }
     }, Ci.nsIThread.DISPATCH_NORMAL);
+};
+
+// Run `fn` once the script running now is done, before the main thread's
+// next task: a microtask. UXP has one process, and its main thread's queue is
+// first in, first out; the HTML parser works through a page in slices of up
+// to 360 ms, each queued again behind what waits, so a task may wait for
+// several of them while a page loads. For messages to and from content
+// scripts, and what uBO does to a page when one asks.
+var dispatchSoon = function(fn) {
+    const queue = tasks;
+    Promise.resolve().then(( ) => {
+        if ( queue.running === false ) { return; }
+        try {
+            fn();
+        } catch (ex) {
+            Cu.reportError(ex);
+        }
+    });
 };
 
 const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

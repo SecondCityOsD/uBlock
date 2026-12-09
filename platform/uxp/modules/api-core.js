@@ -23,7 +23,7 @@
 // Loaded into Extension.jsm's global (see there).
 
 /* global Ci, Cu, Services, setTimeout, clearTimeout, indexedDB, dispatch,
-          EventManager, ExtensionError, PageValue, apiSync, apiAsync, PREF_BRANCH */
+          dispatchSoon, EventManager, ExtensionError, PageValue, apiSync, apiAsync, PREF_BRANCH */
 /* exported createCoreAPIs, forgetCoreData, PREF_MANAGED_STORAGE */
 
 'use strict';
@@ -61,11 +61,13 @@ const makeListenerSet = function(context, set) {
 /******************************************************************************/
 
 // runtime.connect() ports. Each end belongs to one context; messages are
-// structured-cloned and delivered asynchronously, as in Firefox.
+// structured-cloned and delivered asynchronously, as in Firefox -- in a
+// microtask if a content script has one of the ends (see dispatchSoon()).
 
 const PortEnd = class {
-    constructor(context, name, sender) {
+    constructor(context, name, deliver, sender) {
         this.context = context;
+        this.deliver = deliver;
         this.name = name;
         this.peers = new Set();
         this.messageListeners = new Set();
@@ -105,7 +107,7 @@ const PortEnd = class {
     }
 
     receive(data) {
-        dispatch(( ) => {
+        this.deliver(( ) => {
             if ( this.disconnected || this.context.unloaded ) { return; }
             const message = this.context.cloneOut(data);
             for ( const fn of Array.from(this.messageListeners) ) {
@@ -129,7 +131,7 @@ const PortEnd = class {
 
     // The other end went away.
     remoteDisconnected(errorMessage) {
-        dispatch(( ) => {
+        this.deliver(( ) => {
             if ( this.disconnected ) { return; }
             this.close();
             if ( this.context.unloaded ) { return; }
@@ -192,16 +194,19 @@ const Messaging = class {
 
     connectTo(context, portName, receivers) {
         const name = typeof portName === 'string' ? portName : '';
-        const local = new PortEnd(context, name);
+        const deliver = context.isContentScript || receivers.some(other => other.isContentScript)
+            ? dispatchSoon
+            : dispatch;
+        const local = new PortEnd(context, name, deliver);
         if ( receivers.length === 0 ) {
             local.remoteDisconnected(NO_RECEIVER);
         }
         const sender = this.senderOf(context);
         for ( const other of receivers ) {
-            const remote = new PortEnd(other, name, sender);
+            const remote = new PortEnd(other, name, deliver, sender);
             remote.peers.add(local);
             local.peers.add(remote);
-            dispatch(( ) => {
+            deliver(( ) => {
                 if ( remote.disconnected ) { return; }
                 this.onConnect.fireWith(( ) => [ remote.page ], other);
             });

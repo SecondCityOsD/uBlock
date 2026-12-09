@@ -37,8 +37,8 @@
 // Loaded into Extension.jsm's global (see there).
 
 /* global Cc, Ci, Cu, Services, NetUtil, URL, NAME_PREFIX, dispatch,
-          MatchPattern, windowUtilsOf, Context, ExtensionError, PageValue,
-          apiSync, apiAsync, injectAPI */
+          dispatchSoon, MatchPattern, windowUtilsOf, Context, ExtensionError,
+          PageValue, apiSync, apiAsync, injectAPI */
 /* exported createContentAPIs */
 
 'use strict';
@@ -118,8 +118,10 @@ const frameIdOption = options =>
         : undefined;
 
 // Calls reaching into pages complete as a task of their own, as in Firefox,
-// where they cross processes.
+// where they cross processes; style sheets, in a microtask (see
+// dispatchSoon()): mostly asked for by a message of the page's content script.
 const nextTask = ( ) => new Promise(resolve => { dispatch(resolve); });
+const nextMicrotask = ( ) => new Promise(resolve => { dispatchSoon(resolve); });
 
 // The URLs a document is matched by: its own, or with matchAboutBlank, for
 // about:blank and about:srcdoc, its principal's -- the URL of the document
@@ -724,6 +726,11 @@ const ContentScripts = class {
     // descendants the extension may access.
     targetsOf(tab, details) {
         const browser = tab.linkedBrowser;
+        // Closed since tabInNextTask() found it: a microtask may run while
+        // a tab is being removed.
+        if ( !browser ) {
+            throw new ExtensionError('The tab was closed');
+        }
         let root = browser.contentWindow;
         const { frameId } = details;
         if ( typeof frameId === 'number' && frameId !== 0 ) {
@@ -770,10 +777,10 @@ const ContentScripts = class {
     }
 
     // The tab is resolved when the call is made, and the call then runs as
-    // a task of its own: by then the tab may be gone.
-    async tabInNextTask(context, tabId) {
+    // a task of its own (or a microtask): by then the tab may be gone.
+    async tabInNextTask(context, tabId, next = nextTask) {
         const id = this.tracker.getId(this.tracker.tabOrThrow(context, tabId).linkedBrowser);
-        await nextTask();
+        await next();
         const tab = this.tracker.tabById(id);
         if ( tab === null ) {
             throw new ExtensionError(`Invalid tab ID: ${id}`);
@@ -808,7 +815,7 @@ const ContentScripts = class {
             checkCSSOrigin(details.cssOrigin)
         );
         const runAt = checkRunAt(details.runAt);
-        const tab = await this.tabInNextTask(context, tabId);
+        const tab = await this.tabInNextTask(context, tabId, nextMicrotask);
         await Promise.all(this.targetsOf(tab, details).map(win =>
             this.whenFrameReached(win, runAt, frame => { frame.addSheet(sheet); })
         ));
@@ -820,7 +827,7 @@ const ContentScripts = class {
             this.sources.resolve(details, context.url),
             checkCSSOrigin(details.cssOrigin)
         );
-        const tab = await this.tabInNextTask(context, tabId);
+        const tab = await this.tabInNextTask(context, tabId, nextMicrotask);
         for ( const win of this.targetsOf(tab, details) ) {
             const frame = this.existingContext(win);
             if ( frame !== null ) { frame.removeSheet(sheet); }
