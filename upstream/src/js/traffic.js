@@ -118,6 +118,42 @@ function onBeforeRequest(details) {
 
 /******************************************************************************/
 
+// [uBlock-UXP] UXP tells when a page's element (img, iframe, object, embed,
+// video, audio) starts loading what it shows, before the request exists
+// (browser.uxp.onElementLoad, our layer's): answering that the request will
+// be blocked hides the element there and then, before it is painted. The
+// collapser (domCollapser in contentscript.js) only learns of a blocked
+// element from its error event, then asks; the empty box shows meanwhile.
+// It still runs, for what is only blocked later (CNAME uncloaking,
+// redirects). A filtering context of its own: this may run while a page's
+// script runs, whatever uBO was doing with the shared one. A frame's own
+// frameId isn't known yet (-1): filterRequest() needs it for click-to-load
+// only, whose frames are redirected on their first load, never hidden.
+
+const elementLoadContext = new µb.FilteringContext();
+
+function onElementLoad(details) {
+    if ( µb.userSettings.collapseBlocked !== true ) { return; }
+    const { tabId } = details;
+    let pageStore = µb.pageStoreFromTabId(tabId);
+    // As in onBeforeRequest(): a page's first elements may come before uBO
+    // knows of its navigation.
+    if ( pageStore === null ) {
+        const tabContext = µb.tabContextManager.mustLookup(tabId);
+        if ( tabContext.tabId < 0 ) { return; }
+        vAPI.tabs.onNavigation({ tabId, frameId: 0, url: tabContext.rawURL });
+        pageStore = µb.pageStoreFromTabId(tabId);
+        if ( pageStore === null ) { return; }
+    }
+    const fctxt = elementLoadContext.fromWebrequestDetails(details);
+    if ( pageStore.collapsibleResources.has(fctxt.itype) === false ) { return; }
+    if ( pageStore.filterRequest(fctxt) !== 1 ) { return; }
+    if ( fctxt.redirectURL !== undefined ) { return; }
+    return { collapse: true };
+}
+
+/******************************************************************************/
+
 function onBeforeRootFrameRequest(fctxt) {
     const requestURL = fctxt.url;
 
@@ -1347,6 +1383,10 @@ const webRequest = {
 
         return ( ) => {
             vAPI.net.setSuspendableListener(onBeforeRequest);
+            // [uBlock-UXP]
+            if ( self.browser?.uxp?.onElementLoad ) {
+                self.browser.uxp.onElementLoad.addListener(onElementLoad);
+            }
             vAPI.net.addListener('onHeadersReceived', onHeadersReceived, {
                 urls: [ 'http://*/*', 'https://*/*' ]
             }, [ 'blocking', 'responseHeaders' ]);

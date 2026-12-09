@@ -19,8 +19,10 @@
 */
 
 // Content scripts: the manifest's content_scripts, contentScripts.register(),
-// tabs.executeScript()/insertCSS()/removeCSS(), and the tabs.sendMessage()/
-// tabs.connect() side of messaging.
+// tabs.executeScript()/insertCSS()/removeCSS(), the tabs.sendMessage()/
+// tabs.connect() side of messaging, and the page elements which the
+// extension hides as they start loading (browser.uxp.onElementLoad, see
+// ElementLoads).
 //
 // As in Firefox, a document gets one content-script context: an Xray sandbox
 // whose prototype is the document's window, with the expanded principal
@@ -36,9 +38,9 @@
 //
 // Loaded into Extension.jsm's global (see there).
 
-/* global Cc, Ci, Cu, Services, NetUtil, URL, NAME_PREFIX, dispatch,
-          dispatchSoon, MatchPattern, windowUtilsOf, Context, ExtensionError,
-          PageValue, apiSync, apiAsync, injectAPI */
+/* global Blob, Cc, Ci, Cr, Cu, Services, NetUtil, URL, NAME_PREFIX, dispatch,
+          dispatchSoon, MatchPattern, windowUtilsOf, Context, EventManager,
+          ExtensionError, PageValue, apiSync, apiAsync, injectAPI */
 /* exported createContentAPIs */
 
 'use strict';
@@ -53,7 +55,7 @@ const DOCUMENT_TOPICS = [
 ];
 const NO_HOST_PERMISSION = 'Missing host permission for the tab';
 const NOT_CLONEABLE = 'Script returned non-structured-clonable data';
-const { AUTHOR_SHEET, USER_SHEET } = Ci.nsIDOMWindowUtils;
+const { AGENT_SHEET, AUTHOR_SHEET, USER_SHEET } = Ci.nsIDOMWindowUtils;
 // chrome://page-scripts/content/ (see PageScripts)
 const PAGE_SCRIPTS_PACKAGE = 'page-scripts';
 
@@ -160,6 +162,42 @@ const resultOf = function(frame, value) {
         return frame.cloneIn(value);
     } catch {
         throw new ExtensionError(NOT_CLONEABLE);
+    }
+};
+
+// An agent-level sheet parsed once, which documents then share: added to
+// each as it is (see ContentContext.addSheet()). Gecko's RuleProcessorCache
+// files its rules once for all the documents whose agent sheets are the same
+// list -- not at the user level, whose list differs from site to site (uBO's
+// own filters of each).
+// Read from a blob: URL, revoked once read: a data: URL would keep the text
+// twice more for as long as the sheet lives, in its URI's spec and in ours.
+// Removed by its URI object (`sheetURI`): a blob: URI made after the
+// revocation lacks the blob's principal, and Gecko's sheet lookup then finds
+// no equal URI.
+const agentSheetOf = function(css) {
+    const uri = URL.createObjectURL(new Blob([ css ], { type: 'text/css;charset=utf-8' }));
+    const service = Cc['@mozilla.org/content/style-sheet-service;1']
+        .getService(Ci.nsIStyleSheetService);
+    try {
+        const sheetURI = Services.io.newURI(uri, null, null);
+        return {
+            uri,
+            sheetURI,
+            type: AGENT_SHEET,
+            object: service.preloadSheet(sheetURI, service.AGENT_SHEET),
+        };
+    } finally {
+        URL.revokeObjectURL(uri);
+    }
+};
+
+// Undoes ContentContext.addSheet().
+const removeSheetFrom = function(utils, sheet) {
+    if ( sheet.sheetURI !== undefined ) {
+        utils.removeSheet(sheet.sheetURI, sheet.type);
+    } else {
+        utils.removeSheetUsingURIString(sheet.uri, sheet.type);
     }
 };
 
@@ -483,14 +521,26 @@ const ContentContext = class extends Context {
     }
 
     // A document loads a given sheet once; insertions of the same sheet
-    // are counted, and the last removal unloads it.
+    // are counted, and the last removal unloads it. A sheet parsed
+    // beforehand (agentSheetOf()) is added as it is; Gecko refuses it if the
+    // document has it already, from a context of the document before this
+    // one (document.open() makes a new one).
     hasSheet(sheet) {
         return this.sheets.some(s => s.uri === sheet.uri && s.type === sheet.type);
     }
 
     addSheet(sheet) {
         if ( this.hasSheet(sheet) === false ) {
-            windowUtilsOf(this.window).loadSheetUsingURIString(sheet.uri, sheet.type);
+            const utils = windowUtilsOf(this.window);
+            if ( sheet.object === undefined ) {
+                utils.loadSheetUsingURIString(sheet.uri, sheet.type);
+            } else {
+                try {
+                    utils.addSheet(sheet.object, sheet.type);
+                } catch (ex) {
+                    if ( ex.result !== Cr.NS_ERROR_INVALID_ARG ) { throw ex; }
+                }
+            }
         }
         this.sheets.push(sheet);
     }
@@ -500,7 +550,7 @@ const ContentContext = class extends Context {
         if ( i === -1 ) { return; }
         this.sheets.splice(i, 1);
         if ( this.hasSheet(sheet) ) { return; }
-        windowUtilsOf(this.window).removeSheetUsingURIString(sheet.uri, sheet.type);
+        removeSheetFrom(windowUtilsOf(this.window), sheet);
     }
 
     unload() {
@@ -525,12 +575,250 @@ const ContentContext = class extends Context {
             const utils = windowUtilsOf(window);
             for ( const sheet of new Map(sheets.map(s => [ `${s.type}${s.uri}`, s ])).values() ) {
                 try {
-                    utils.removeSheetUsingURIString(sheet.uri, sheet.type);
+                    removeSheetFrom(utils, sheet);
                 } catch {
                 }
             }
         }
         Cu.nukeSandbox(sandbox);
+    }
+};
+
+/******************************************************************************/
+
+// browser.uxp.onElementLoad, not WebExtension API: a page's element starts
+// loading what it shows (img, iframe, object, embed, video, audio), as
+// Extension.jsm's content policy hears before the request exists. A
+// listener answering { collapse: true } has the element hidden there and
+// then, before it is painted: uBO answers whether it will block the
+// request. Its own collapser (domCollapser in contentscript.js) only hears
+// of a blocked element from its error event, then asks the background page,
+// and the empty box shows until the answer comes: 0.4-0.8 s on a busy page,
+// where each message may wait for a slice of the HTML parser.
+//
+// The rule which hides them is an agent sheet parsed once (agentSheetOf()),
+// in every document of a content script from its start while the extension
+// listens: added then, it restyles a document which has nothing yet, and
+// documents keep the same list of agent sheets, which the engine needs to
+// share them. An element is hidden by an attribute of a random name, as
+// uBO's collapser does; shown again if it then loads something which isn't
+// to be hidden. Attributes are set in a microtask: not while Gecko is in
+// the middle of starting a load, and before anything paints.
+//
+// An image takes a load of the same URL already under way in its document,
+// and then Gecko asks no policy about it: the HTML parser loads images
+// ahead, as their document's (preloads), before it makes their elements
+// or while it waits for a script. So a document's own image loads are
+// asked about too while it is parsed, and images of a URL to hide are
+// looked for in the document, then among the elements the parser adds.
+//
+// Gecko checks a load more than once (a frame's from its docshell, then
+// from its channel; an image's from the image loader, then from its
+// channel): a document's answers are kept by URL. A listener's Promise
+// cannot be waited for.
+
+const ElementLoads = class {
+    constructor(extension, scripts) {
+        this.extension = extension;
+        this.scripts = scripts;
+        this.onElementLoad = new EventManager('uxp.onElementLoad');
+        const uuid = Cc['@mozilla.org/uuid-generator;1']
+            .getService(Ci.nsIUUIDGenerator)
+            .generateUUID().toString();
+        this.attribute = `u${uuid.replace(/[^0-9a-f]/g, '').slice(0, 12)}`;
+        this.sheet = null;
+        // element -> { url, collapse }: the last load it was asked about
+        this.elements = new WeakMap();
+        // document -> { answers, hidden, scanning, observer } (see stateOf())
+        this.documents = new WeakMap();
+        // The elements whose loads of a type uBO collapses (domCollapser):
+        // not a video for its poster image.
+        const p = Ci.nsIContentPolicy;
+        this.tagsByType = new Map([
+            [ p.TYPE_IMAGE, new Set([ 'img' ]) ],
+            [ p.TYPE_IMAGESET, new Set([ 'img' ]) ],
+            [ p.TYPE_MEDIA, new Set([ 'audio', 'video' ]) ],
+            [ p.TYPE_OBJECT, new Set([ 'embed', 'object' ]) ],
+            [ p.TYPE_SUBDOCUMENT, new Set([ 'iframe' ]) ],
+        ]);
+        this.imageTypes = new Set([ p.TYPE_IMAGE, p.TYPE_IMAGESET ]);
+    }
+
+    // The content policy asks for each load.
+    watches(policyType) {
+        return this.tagsByType.has(policyType) && this.onElementLoad.hasListeners;
+    }
+
+    // A new document of a content script.
+    prepare(context) {
+        if ( this.onElementLoad.hasListeners === false ) { return; }
+        if ( this.sheet === null ) {
+            const selectors = new Set();
+            for ( const tags of this.tagsByType.values() ) {
+                for ( const tag of tags ) { selectors.add(`${tag}[${this.attribute}]`); }
+            }
+            this.sheet = agentSheetOf(`${Array.from(selectors).join(',')}\n{display:none!important;}`);
+        }
+        context.addSheet(this.sheet);
+    }
+
+    onLoad(policyType, location, requestOrigin, node, requestPrincipal) {
+        if ( this.sheet === null || node === null ) { return; }
+        if ( location.schemeIs('http') === false && location.schemeIs('https') === false ) { return; }
+        if ( node.nodeType === 1 ) {
+            this.onElement(policyType, location, requestOrigin, node, requestPrincipal);
+            return;
+        }
+        // The document's own: an image the parser loads ahead, or one of its
+        // style sheets'.
+        if ( node.nodeType !== 9 || this.imageTypes.has(policyType) === false ) { return; }
+        if ( node.readyState !== 'loading' || this.mayHide(node) === false ) { return; }
+        const collapse = this.answerOf(node, policyType, location, requestOrigin, node, requestPrincipal);
+        if ( collapse === true ) {
+            this.hideImages(node, location.spec);
+        }
+    }
+
+    onElement(policyType, location, requestOrigin, element, requestPrincipal) {
+        if ( this.tagsByType.get(policyType).has(element.localName) === false ) { return; }
+        const url = location.spec;
+        const known = this.elements.get(element);
+        if ( known !== undefined && known.url === url ) { return; }
+        const doc = element.ownerDocument;
+        if ( this.mayHide(doc) === false ) { return; }
+        const collapse = this.answerOf(doc, policyType, location, requestOrigin, element, requestPrincipal);
+        if ( collapse === undefined ) { return; }
+        this.elements.set(element, { url, collapse });
+        if ( collapse !== (known !== undefined && known.collapse) ) {
+            dispatchSoon(( ) => {
+                const last = this.elements.get(element);
+                if ( last === undefined || last.url !== url ) { return; }
+                this.mark(element, collapse);
+            });
+        }
+        // Other images of the URL take this load.
+        if ( collapse && this.imageTypes.has(policyType) ) {
+            this.hideImages(doc, url);
+        }
+    }
+
+    // The document has our sheet, or it will: its content-script context
+    // comes with its first element.
+    mayHide(doc) {
+        const win = doc.defaultView;
+        if ( win === null ) { return false; }
+        const context = this.scripts.existingContext(win);
+        if ( context === null ) { return doc.documentElement === null; }
+        return context.document === doc && context.hasSheet(this.sheet);
+    }
+
+    stateOf(doc) {
+        let state = this.documents.get(doc);
+        if ( state === undefined ) {
+            state = {
+                answers: new Map(),     // "type url" -> collapse
+                hidden: new Set(),      // the URLs of images to hide
+                scanning: false,
+                observer: null,
+            };
+            this.documents.set(doc, state);
+        }
+        return state;
+    }
+
+    // The listeners' answer for a load of the document; undefined if the
+    // document isn't in a tab. A frame's own window isn't asked for: Gecko
+    // would make it for us (see policyLoadOf()).
+    answerOf(doc, policyType, location, requestOrigin, node, requestPrincipal) {
+        const key = `${policyType} ${location.spec}`;
+        const known = this.documents.get(doc);
+        if ( known !== undefined && known.answers.has(key) ) {
+            return known.answers.get(key);
+        }
+        const { webRequest } = this.extension;
+        if ( webRequest === null ) { return; }
+        const { details } = webRequest.policyLoadOf(
+            policyType, location, requestOrigin, node, requestPrincipal,
+            { frameWindow: false }
+        );
+        if ( details.tabId === -1 ) { return; }
+        const collapse = this.ask(details);
+        this.stateOf(doc).answers.set(key, collapse);
+        return collapse;
+    }
+
+    ask(details) {
+        return this.onElementLoad.fire(details).some(({ context, value }) => {
+            if ( value === null || typeof value !== 'object' ) { return false; }
+            try {
+                return context.cloneIn(value).collapse === true;
+            } catch {
+            }
+            return false;
+        });
+    }
+
+    // The document's images of the URL: those it has, and those the parser
+    // adds until it is done.
+    hideImages(doc, url) {
+        const state = this.stateOf(doc);
+        if ( state.hidden.has(url) ) { return; }
+        state.hidden.add(url);
+        if ( state.scanning === false ) {
+            state.scanning = true;
+            dispatchSoon(( ) => {
+                state.scanning = false;
+                for ( const image of doc.images ) {
+                    this.hideImage(image, state);
+                }
+            });
+        }
+        if ( state.observer === null && doc.readyState === 'loading' ) {
+            this.watchParser(doc, state);
+        }
+    }
+
+    hideImage(image, state) {
+        const url = image.src;
+        if ( state.hidden.has(url) === false ) { return; }
+        const known = this.elements.get(image);
+        if ( known !== undefined && known.url === url ) { return; }
+        this.elements.set(image, { url, collapse: true });
+        this.mark(image, true);
+    }
+
+    watchParser(doc, state) {
+        const added = records => {
+            for ( const record of records ) {
+                for ( const node of record.addedNodes ) {
+                    if ( node.nodeType !== 1 ) { continue; }
+                    if ( node.localName === 'img' ) {
+                        this.hideImage(node, state);
+                    }
+                    if ( node.firstElementChild === null ) { continue; }
+                    for ( const image of node.getElementsByTagName('img') ) {
+                        this.hideImage(image, state);
+                    }
+                }
+            }
+        };
+        const observer = new doc.defaultView.MutationObserver(added);
+        observer.observe(doc, { childList: true, subtree: true });
+        state.observer = observer;
+        const done = ( ) => {
+            Services.els.removeSystemEventListener(doc, 'DOMContentLoaded', done, false);
+            added(observer.takeRecords());
+            observer.disconnect();
+        };
+        Services.els.addSystemEventListener(doc, 'DOMContentLoaded', done, false);
+    }
+
+    mark(element, collapse) {
+        if ( collapse ) {
+            element.setAttribute(this.attribute, '');
+        } else {
+            element.removeAttribute(this.attribute);
+        }
     }
 };
 
@@ -558,6 +846,7 @@ const ContentScripts = class {
         );
         this.registered = new Set();
         this.pageScripts = new PageScripts();
+        this.elementLoads = new ElementLoads(extension, this);
         this.observer = {
             observe: (subject, topic) => { this.observe(subject, topic); },
         };
@@ -704,6 +993,11 @@ const ContentScripts = class {
         } catch (ex) {
             this.extension.unloadContext(innerWindowID);
             throw ex;
+        }
+        try {
+            this.elementLoads.prepare(context);
+        } catch (ex) {
+            Cu.reportError(ex);
         }
         return context;
     }
@@ -910,7 +1204,11 @@ const ContentScripts = class {
 const createContentAPIs = function(extension) {
     const scripts = new ContentScripts(extension);
     scripts.start();
-    extension.onShutdown(( ) => { scripts.stop(); });
+    extension.elementLoads = scripts.elementLoads;
+    extension.onShutdown(( ) => {
+        extension.elementLoads = null;
+        scripts.stop();
+    });
 
     const tree = {
         tabs: {
@@ -924,6 +1222,10 @@ const createContentAPIs = function(extension) {
         },
         contentScripts: {
             register: apiAsync((context, options) => scripts.register(context, options)),
+        },
+        // Not WebExtension API: what UXP offers besides.
+        uxp: {
+            onElementLoad: scripts.elementLoads.onElementLoad,
         },
     };
 

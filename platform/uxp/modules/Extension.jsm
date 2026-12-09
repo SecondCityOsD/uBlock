@@ -58,7 +58,7 @@ var NAME_PREFIX = 'ublock-uxp';
 // (PREF_MANAGED_STORAGE, api-core.js) among them.
 var PREF_BRANCH = `extensions.${NAME_PREFIX}.`;
 
-Cu.importGlobalProperties([ 'URL', 'indexedDB' ]);
+Cu.importGlobalProperties([ 'Blob', 'URL', 'indexedDB' ]);
 
 {
     const base = __URI__.slice(0, __URI__.lastIndexOf('/') + 1);
@@ -344,7 +344,7 @@ const SlowScriptLimit = class {
 // shutdown): our own files stream through channels which keep their
 // moz-extension: URL, CSS localized as by Firefox. URL parsing, other
 // extensions' URLs and substitutions remain UXP's handler's. Which files
-// web pages may load (web_accessible_resources): see WebAccessiblePolicy.
+// web pages may load (web_accessible_resources): see ContentPolicy.
 
 const MOZ_EXTENSION_CONTRACT = '@mozilla.org/network/protocol;1?name=moz-extension';
 
@@ -424,7 +424,7 @@ const ExtensionProtocol = class {
 
     // Static: UXP takes per-URL flags from native handlers only. As in
     // Firefox for web-accessible resources, loadable and fetchable by
-    // anyone; WebAccessiblePolicy restricts the other files.
+    // anyone; ContentPolicy restricts the other files.
     get protocolFlags() {
         const p = Ci.nsIProtocolHandler;
         return p.URI_STD | p.URI_IS_LOCAL_RESOURCE |
@@ -545,14 +545,17 @@ const ExtensionProtocol = class {
 
 /******************************************************************************/
 
-// Which of the extension's files others may load: web_accessible_resources
-// only, as in Firefox (where the protocol handler's per-URL flags say so).
-// The browser, the extension's pages and its content scripts may load any.
-// A web page's load of a web-accessible resource goes through the
-// extension's webRequest.onBeforeRequest listeners, which may cancel it
-// (see api-webrequest.js, onResourceLoad()).
+// A content policy, which Gecko asks about every load before it starts:
+// - Which of the extension's files others may load: web_accessible_resources
+//   only, as in Firefox (where the protocol handler's per-URL flags say so).
+//   The browser, the extension's pages and its content scripts may load any.
+//   A web page's load of a web-accessible resource goes through the
+//   extension's webRequest.onBeforeRequest listeners, which may cancel it
+//   (see api-webrequest.js, onResourceLoad()).
+// - Page elements loading what they show, which the extension may hide
+//   there and then (see api-content.js, ElementLoads).
 
-const WebAccessiblePolicy = class {
+const ContentPolicy = class {
     constructor(extension) {
         this.extension = extension;
         this.registrar = Components.manager.QueryInterface(Ci.nsIComponentRegistrar);
@@ -560,7 +563,7 @@ const WebAccessiblePolicy = class {
         this.classID = Components.ID(Cc['@mozilla.org/uuid-generator;1']
             .getService(Ci.nsIUUIDGenerator)
             .generateUUID().toString());
-        this.contractID = `@${NAME_PREFIX}/web-accessible-policy;1`;
+        this.contractID = `@${NAME_PREFIX}/content-policy;1`;
         this.QueryInterface = XPCOMUtils.generateQI([ Ci.nsIContentPolicy, Ci.nsIFactory ]);
         // Gecko consults the policy for a moment after it is unregistered
         // (category changes reach the content policy service in a later
@@ -574,7 +577,7 @@ const WebAccessiblePolicy = class {
     register() {
         this.registrar.registerFactory(
             this.classID,
-            'uBlock UXP web-accessible resources',
+            'uBlock UXP content policy',
             this.contractID,
             this
         );
@@ -611,9 +614,23 @@ const WebAccessiblePolicy = class {
 
     // nsIContentPolicy
     shouldLoad(contentType, location, requestOrigin, context, mimeTypeGuess, extra, requestPrincipal) {
+        if ( this.registered === false ) { return this.ACCEPT; }
+        if ( location.schemeIs('moz-extension') ) {
+            return this.shouldLoadResource(contentType, location, requestOrigin, context, extra, requestPrincipal);
+        }
+        const { elementLoads } = this.extension;
+        if ( elementLoads !== null && elementLoads.watches(contentType) ) {
+            try {
+                elementLoads.onLoad(contentType, location, requestOrigin, context, requestPrincipal);
+            } catch (ex) {
+                Cu.reportError(ex);
+            }
+        }
+        return this.ACCEPT;
+    }
+
+    shouldLoadResource(contentType, location, requestOrigin, context, extra, requestPrincipal) {
         const { ACCEPT, REJECT } = this;
-        if ( this.registered === false ) { return ACCEPT; }
-        if ( location.schemeIs('moz-extension') === false ) { return ACCEPT; }
         if ( location.host !== this.extension.uuid ) { return ACCEPT; }
         if ( this.isPrivileged(requestOrigin, requestPrincipal) ) { return ACCEPT; }
         if ( this.extension.webAccessible.matches(location.spec) === false ) { return REJECT; }
@@ -767,6 +784,7 @@ var Extension = class {
         // Where uBO redirects requests to among its own files, until they
         // are: see ExtensionProtocol.isForeignRedirect().
         this.ownRedirects = new Set();
+        this.elementLoads = null;
         this.messaging = null;
         this.shutdownStarted = false;
         this.consoleListener = {
@@ -1040,8 +1058,8 @@ var Extension = class {
     registerOrigin() {
         const protocol = new ExtensionProtocol(this);
         protocol.register();
-        const webAccessiblePolicy = new WebAccessiblePolicy(this);
-        webAccessiblePolicy.register();
+        const contentPolicy = new ContentPolicy(this);
+        contentPolicy.register();
 
         const policy = Cc['@mozilla.org/addons/policy-service;1']
             .getService(Ci.nsIAddonPolicyService).wrappedJSObject;
@@ -1072,7 +1090,7 @@ var Extension = class {
             policy.setAddonLoadURICallback(this.id, null);
             policy.setAddonHasPermissionCallback(this.id, null);
             policy.setAddonLocalizeCallback(this.id, null);
-            webAccessiblePolicy.unregister();
+            contentPolicy.unregister();
             protocol.unregister();
         });
     }

@@ -821,7 +821,8 @@ const WebRequestService = class {
     }
 
     // Firefox's tab, window and frame IDs: frame 0 is the tab's top-level
-    // window, other frames go by their outer window ID.
+    // window, other frames go by their outer window ID (-1 when it isn't
+    // known: see policyLoadOf()).
     tabDetails(browser, type, windowId, parentWindowId) {
         const tab = browser !== null ? this.tracker.tabForBrowser(browser) : null;
         if ( tab === null ) {
@@ -1134,14 +1135,41 @@ const WebRequestService = class {
     // policy. Returns true when a listener cancelled the load.
     onResourceLoad(policyType, location, requestOrigin, node, requestPrincipal) {
         if ( this.events.onBeforeRequest.hasListeners === false ) { return false; }
+        const { browser, details } = this.policyLoadOf(
+            policyType, location, requestOrigin, node, requestPrincipal
+        );
+        const request = {
+            channel: null,
+            loadInfo: null,
+            browser,
+            details: Object.assign({ requestId: String(nextRequestId++) }, details),
+        };
+        const { sync } = this.outcomeOf(this.dispatch('onBeforeRequest', request));
+        return sync.some(result => result !== null && typeof result === 'object' && result.cancel === true);
+    }
+
+    // A load seen by Extension.jsm's content policy, before its request
+    // exists: its tab's browser, and its webRequest details but the request
+    // ID (none yet, and none for a load which isn't a request).
+    //
+    // A frame's details name its own window (frameId), which doesn't exist
+    // yet when its first page starts loading: asked for, Gecko makes it
+    // there and then, an about:blank document with our content scripts in
+    // it, ~20 ms a frame. With `frameWindow` false, a frame's load is told
+    // from its element's document, its own frameId unknown (-1).
+    policyLoadOf(policyType, location, requestOrigin, node, requestPrincipal, { frameWindow = true } = {}) {
         const type = typeOfPolicy(policyType);
         // The window the resource loads into: a frame's own for a subdocument.
         let win = null;
+        let fromElement = false;
         try {
-            if ( type === 'sub_frame' && node.contentWindow ) {
-                win = node.contentWindow;
-            } else if ( node instanceof Ci.nsIDOMWindow ) {
+            if ( node instanceof Ci.nsIDOMWindow ) {
                 win = node;
+            } else if ( type === 'sub_frame' && frameWindow === false && node.nodeType === 1 ) {
+                win = node.ownerDocument.defaultView;
+                fromElement = true;
+            } else if ( type === 'sub_frame' && node.contentWindow ) {
+                win = node.contentWindow;
             } else {
                 win = (node.ownerDocument || node).defaultView;
             }
@@ -1153,26 +1181,24 @@ const WebRequestService = class {
             incognito = requestPrincipal.originAttributes.privateBrowsingId > 0;
         } catch {
         }
+        let windowId = win ? outerWindowIdOf(win) : 0;
+        let parentWindowId = win && win.parent !== win ? outerWindowIdOf(win.parent) : 0;
+        if ( fromElement ) {
+            parentWindowId = windowId;
+            windowId = -1;
+        }
         const details = Object.assign({
-            requestId: String(nextRequestId++),
             url: location.asciiSpec,
             method: 'GET',
             type,
-        }, this.tabDetails(
-            browser,
-            type,
-            win ? outerWindowIdOf(win) : 0,
-            win && win.parent !== win ? outerWindowIdOf(win.parent) : 0
-        ), {
+        }, this.tabDetails(browser, type, windowId, parentWindowId), {
             originUrl: requestPrincipal && requestPrincipal.URI ? requestPrincipal.URI.asciiSpec : undefined,
             documentUrl: requestOrigin ? requestOrigin.asciiSpec : undefined,
             incognito,
             cookieStoreId: 'firefox-default',
             proxyInfo: null,
         });
-        const request = { channel: null, loadInfo: null, browser, details };
-        const { sync } = this.outcomeOf(this.dispatch('onBeforeRequest', request));
-        return sync.some(result => result !== null && typeof result === 'object' && result.cancel === true);
+        return { browser, details };
     }
 };
 
