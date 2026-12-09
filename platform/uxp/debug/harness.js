@@ -2115,9 +2115,13 @@ const runPopup = async function() {
 // requestheader=, also of a request which was redirected; csp= and
 // permissions=; strict blocking to document-blocked.html; dns.resolve(),
 // and CNAME uncloaking of a real public hostname (skipped when its CNAME
-// cannot be looked up); the privacy settings uBO controls.
+// cannot be looked up); the privacy settings uBO controls. A site whose
+// HTML filters only stop scripts: its page isn't held back.
 
 const FILTERING_HOST = 'uxp-filtering.test';
+const SCRIPTS_HOST = 'uxp-scripts.test';
+// When the second half of its page comes
+const SCRIPTS_SPLIT_MS = 2000;
 // A public hostname whose CNAME chain ends on Akamai's akamaiedge.net.
 const CNAME_HOST = 'www.microsoft.com';
 const CNAME_DOMAIN = 'akamaiedge.net';
@@ -2133,6 +2137,10 @@ const FILTERING_FILTERS = [
     `||${FILTERING_HOST}^*/permissions.html$permissions=geolocation=()`,
     `||${FILTERING_HOST}^*/strict.html$document`,
     `||${CNAME_DOMAIN}^$image`,
+    `${SCRIPTS_HOST}##^script:has-text(uxpStopInline)`,
+    `${SCRIPTS_HOST}##^script:has-text(uxpStopData)`,
+    `${SCRIPTS_HOST}##^script[data-uxp-stop]:has-text(uxpStopMarked)`,
+    `${SCRIPTS_HOST}##^script:has-text(/uxpStopRe[0-9]+/)`,
 ];
 // replace= takes trusted filters only.
 const FILTERING_USER_SETTINGS = [ [ 'userFiltersTrusted', 'true' ] ];
@@ -2196,6 +2204,35 @@ ${dataset}.results = JSON.stringify({
     headerScriptRan: window.uxpHeaderScriptRan === true,
 });
 </script></body>`);
+    // Its scripts don't spell out what the filters look for, but those
+    // which they stop. The page's own listener records the scripts it hears
+    // of. The second half comes later: a comment to split.
+    case '/scripts.html':
+        return {
+            type: 'text/html; charset=utf-8',
+            splitDelayMs: SCRIPTS_SPLIT_MS,
+            body: `<!doctype html><html><head><meta charset="utf-8"><title>uxp-scripts</title>
+<script>
+window.uxpRan = [];
+window.uxpHeard = [];
+window.addEventListener('beforescriptexecute', ev => { window.uxpHeard.push(ev.target.id); }, true);
+</script>
+<script id="inline">window.uxpRan.push('inline'); // uxpStopInline</script>
+<script id="data" type="application/json">{ "uxpStopData": 1 }</script>
+<script id="check">window.uxpDataGone = document.getElementById('data') === null;</script>
+<script id="marked" data-uxp-stop>window.uxpRan.push('marked'); // uxpStopMarked</script>
+<script id="unmarked">window.uxpRan.push('unmarked'); // uxpStopMarked</script>
+<script id="regex">window.uxpRan.push('regex'); // uxpStopRe42</script>
+</head><body><div id="uxp-first">first half</div>
+<!--${'.'.repeat(3000)}-->
+<script id="later">{
+    const script = document.createElement('script');
+    script.id = 'dynamic';
+    script.textContent = "window.uxpRan.push('dynamic'); // uxpStop" + "Inline";
+    document.body.appendChild(script);
+}</script>
+<div id="uxp-last">last</div></body></html>`,
+        };
     case '/gzip.html': {
         const gzipped = gzipOf(GZIP_PAGE);
         return gzipped === null
@@ -2301,6 +2338,34 @@ const runFiltering = async function() {
                 redirectedOther: await fetched('/redirected.txt', 'kept'),
             };
             page.close();
+        });
+
+        // HTML filters which only stop scripts: the page shows before all of
+        // it has come; what they stop is taken out, never heard of by the
+        // page, data scripts before the next script runs, and a script which
+        // the page adds later is stopped too.
+        await section('scripts', async ( ) => {
+            const url = `http://${SCRIPTS_HOST}:${server.port}/scripts.html`;
+            const started = Date.now();
+            const tab = win.gBrowser.addTab(url);
+            win.gBrowser.selectedTab = tab;
+            const docOf = ( ) => {
+                const d = tab.linkedBrowser.contentDocument;
+                return d && d.documentURI === url ? d : null;
+            };
+            await waitFor(( ) => docOf().getElementById('uxp-first'), 30000, 'the first half');
+            const firstMs = Date.now() - started;
+            const doc = await waitFor(( ) => docOf().readyState === 'complete' && docOf(), 30000, url);
+            const page = Cu.waiveXrays(doc.defaultView);
+            report.scripts = {
+                firstMs,
+                completeMs: Date.now() - started,
+                ran: Array.from(page.uxpRan || []),
+                heard: Array.from(page.uxpHeard || []),
+                dataGone: page.uxpDataGone === true,
+                inPage: Array.from(doc.scripts, s => s.id),
+            };
+            win.gBrowser.removeTab(tab);
         });
 
         await section('gzip', async ( ) => {
@@ -2463,6 +2528,13 @@ const runFiltering = async function() {
     checks.htmlFilteringGzip = gzip.encoded === false
         ? 'SKIP: no gzip converter'
         : pass(gzip.htmlRemoved === true && gzip.htmlKept === true, gzip);
+    const scripts = report.scripts || {};
+    checks.scriptFilters = pass(
+        scripts.firstMs < SCRIPTS_SPLIT_MS && scripts.completeMs >= SCRIPTS_SPLIT_MS &&
+        JSON.stringify(scripts.ran) === '["unmarked"]' && scripts.dataGone === true &&
+        JSON.stringify(scripts.heard) === '["check","unmarked","later"]' &&
+        JSON.stringify(scripts.inPage) === '["","check","unmarked","later"]',
+        scripts);
     checks.replace = pass(page.replaced === 'uxpAfter', page.replaced);
     checks.redirect = pass(page.redirect === 'loaded' && page.redirectedScriptRan === false && served('/redirect.js') === false,
         [ page.redirect, page.redirectedScriptRan, served('/redirect.js') ]);
@@ -4585,7 +4657,7 @@ const SCENARIO_USER_SETTINGS = {
 // Test pages served under a name of their own (network.dns.localDomains).
 const SCENARIO_HOSTS = {
     cosmetic: COSMETIC_HOST,
-    filtering: FILTERING_HOST,
+    filtering: `${FILTERING_HOST},${SCRIPTS_HOST}`,
     guards: [
         GUARDS_HOST, GUARDS_OTHER_HOST, GUARDS_API_HOST, GUARDS_AD_HOST, GUARDS_SCRIPT_HOST,
         GUARDS_POPUP_HOST, GUARDS_LATE_HOST, GUARDS_IDN_HOST,

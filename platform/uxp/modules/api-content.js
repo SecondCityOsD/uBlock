@@ -882,6 +882,183 @@ const ElementLoads = class {
 
 /******************************************************************************/
 
+// browser.uxp.stopScripts(), not WebExtension API: script filters which don't
+// hold the page back. uBO's HTML filters (##^) take elements out of a page's
+// HTML, which uBO collects whole first (filterResponseData()): nothing of
+// the page shows until its last byte has come. Most of them only take out an
+// inline script by its text (##^script:has-text(...)). When a page's HTML
+// filters are all of that kind, uBO asks instead, as the response starts
+// (onHeadersReceived), that the request's document stop those scripts
+// itself: Gecko tells a document's listeners before it runs a script
+// (beforescriptexecute), and they may cancel it.
+//
+// The document is known by its channel, before it has any script: its
+// docShell's current channel when its root element goes in. Its window gets
+// the listener before the page gets any; a script stopped is taken out of
+// the page, as from the HTML, and the page's listeners never hear of it.
+// Scripts which never run (JSON data, templates) fire no event: while the
+// parser works, a mutation observer takes them out, its callback run before
+// the parser runs the next script (a microtask checkpoint). It looks at the
+// scripts it hasn't seen, not at what was added: a page of 5,000 elements
+// took 1.2 s longer to load when it did. Not those which run: one taken out
+// then still runs, its event no longer heard from the window. Scripts which
+// the page adds later are stopped too, which HTML filters can't do.
+//
+// The page's listeners read only their closure: the runtime's `control`
+// tells them that it has stopped (see `dispatch` in Extension.jsm).
+
+// The types of script which Gecko runs (nsContentUtils::IsJavascriptMIMEType()
+// and modules), parameters left out; a `language` attribute, without a type,
+// is one of them after `text/`.
+const SCRIPT_TYPES = new Set([
+    'application/ecmascript', 'application/javascript',
+    'application/x-ecmascript', 'application/x-javascript',
+    'text/ecmascript', 'text/javascript', 'text/javascript1.0',
+    'text/javascript1.1', 'text/javascript1.2', 'text/javascript1.3',
+    'text/javascript1.4', 'text/javascript1.5', 'text/javascript1.6',
+    'text/javascript1.7', 'text/javascript1.8', 'text/jscript',
+    'text/livescript', 'text/x-ecmascript', 'text/x-javascript', 'module',
+]);
+
+const scriptRuns = function(script) {
+    const type = script.getAttribute('type');
+    if ( type !== null ) {
+        const name = type.replace(/;.*$/, '').trim().toLowerCase();
+        return name === '' || SCRIPT_TYPES.has(name);
+    }
+    const language = script.getAttribute('language');
+    if ( language === null || language === '' ) { return true; }
+    return SCRIPT_TYPES.has(`text/${language.trim().toLowerCase()}`);
+};
+
+const ScriptStops = class {
+    constructor() {
+        this.control = { running: true };
+        // { channel, tests, time }: the documents to come
+        this.pending = [];
+    }
+
+    // `filters`: [ { selector, needles: [ { source, flags } ] } ]: a script
+    // which matches a filter's selector and all of its needles is stopped.
+    // False if the channel's document can't be told to.
+    expect(channel, filters, doc) {
+        if ( 'onbeforescriptexecute' in doc === false ) { return false; }
+        if ( (channel.loadFlags & Ci.nsIChannel.LOAD_DOCUMENT_URI) === 0 ) { return false; }
+        const tests = [];
+        try {
+            for ( const { selector, needles } of filters ) {
+                doc.createElement('script').matches(selector);
+                tests.push({
+                    selector: String(selector),
+                    needles: needles.map(({ source, flags }) => new RegExp(source, flags)),
+                });
+            }
+        } catch {
+            return false;
+        }
+        if ( tests.length === 0 ) { return false; }
+        this.prune();
+        this.pending.push({ channel, tests, time: Date.now() });
+        return true;
+    }
+
+    // Requests which made no document (a download, an error, a load stopped
+    // before its response) are forgotten a minute after their response.
+    prune() {
+        const now = Date.now();
+        this.pending = this.pending.filter(({ channel, time }) => {
+            if ( now - time < 60000 ) { return true; }
+            try {
+                return channel.isPending();
+            } catch {
+            }
+            return false;
+        });
+    }
+
+    onNewDocument(win) {
+        if ( this.pending.length === 0 ) { return; }
+        let channel = null;
+        try {
+            channel = win.QueryInterface(Ci.nsIInterfaceRequestor)
+                .getInterface(Ci.nsIWebNavigation)
+                .QueryInterface(Ci.nsIDocShell)
+                .currentDocumentChannel;
+        } catch {
+        }
+        const i = channel !== null
+            ? this.pending.findIndex(p => p.channel === channel)
+            : -1;
+        if ( i === -1 ) { return; }
+        const { tests } = this.pending[i];
+        this.pending.splice(i, 1);
+        // Whatever happens, the document's content scripts come next.
+        try {
+            this.install(win, tests);
+        } catch (ex) {
+            Cu.reportError(ex);
+        }
+    }
+
+    install(win, tests) {
+        const { control } = this;
+        const matches = node => {
+            try {
+                let text;
+                for ( const { selector, needles } of tests ) {
+                    if ( node.matches(selector) === false ) { continue; }
+                    text ??= node.textContent;
+                    if ( needles.every(needle => needle.test(text)) ) { return true; }
+                }
+            } catch {
+            }
+            return false;
+        };
+        win.addEventListener('beforescriptexecute', ev => {
+            if ( control.running === false ) { return; }
+            const script = ev.target;
+            if ( matches(script) === false ) { return; }
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            script.remove();
+        }, true);
+        // The parser adds scripts after those it has: the new ones are last.
+        // A script is done once something follows it; until then, its text
+        // may come in parts.
+        const scripts = win.document.getElementsByTagName('script');
+        const known = new WeakSet();
+        const parsed = ( ) => {
+            if ( control.running === false ) { return; }
+            for ( let i = scripts.length - 1; i >= 0; i-- ) {
+                const script = scripts[i];
+                if ( known.has(script) ) { break; }
+                if ( scriptRuns(script) ) {
+                    known.add(script);
+                } else if ( matches(script) ) {
+                    script.remove();
+                } else if ( script.nextSibling !== null ) {
+                    known.add(script);
+                }
+            }
+        };
+        // The records aren't read: a page adds many nodes, which would each
+        // cost.
+        const observer = new win.MutationObserver(parsed);
+        observer.observe(win.document, { childList: true, subtree: true });
+        win.addEventListener('DOMContentLoaded', ( ) => {
+            parsed();
+            observer.disconnect();
+        }, { capture: true, once: true });
+    }
+
+    stop() {
+        this.control.running = false;
+        this.pending = [];
+    }
+};
+
+/******************************************************************************/
+
 const ContentScripts = class {
     constructor(extension) {
         this.extension = extension;
@@ -906,6 +1083,7 @@ const ContentScripts = class {
         this.registered = new Set();
         this.pageScripts = new PageScripts();
         this.elementLoads = new ElementLoads(extension, this);
+        this.scriptStops = new ScriptStops();
         this.observer = {
             observe: (subject, topic) => { this.observe(subject, topic); },
         };
@@ -923,6 +1101,7 @@ const ContentScripts = class {
         }
         this.registered.clear();
         this.pageScripts.stop();
+        this.scriptStops.stop();
     }
 
     observe(subject, topic) {
@@ -931,6 +1110,7 @@ const ContentScripts = class {
             case 'document-element-inserted': {
                 const win = subject.defaultView;
                 if ( win !== null && win.document === subject ) {
+                    this.scriptStops.onNewDocument(win);
                     this.onNewDocument(win, true);
                 }
                 break;
@@ -1299,6 +1479,12 @@ const createContentAPIs = function(extension) {
             onElementLoad: scripts.elementLoads.onElementLoad,
             registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),
             unregisterSheet: apiSync((context, name) => { scripts.sharedSheets.unregister(name); }),
+            stopScripts: apiSync((context, requestId, filters) => {
+                const { webRequest } = extension;
+                const channel = webRequest !== null ? webRequest.channelOf(requestId) : null;
+                if ( channel === null || Array.isArray(filters) === false ) { return false; }
+                return scripts.scriptStops.expect(channel, context.cloneIn(filters), context.window.document);
+            }),
         },
     };
 

@@ -586,7 +586,14 @@ function onHeadersReceived(details) {
         // html filtering
         if ( mime === 'text/html' || mime === 'application/xhtml+xml' ) {
             const selectors = htmlFilteringEngine.retrieve(fctxt);
-            if ( selectors ) {
+            // [uBlock-UXP] Unless they only stop scripts, and nothing else
+            // holds the page back (see htmlFilteringEngine.stopScripts())
+            if (
+                selectors && (
+                    jobs.length !== 0 ||
+                    htmlFilteringEngine.stopScripts(details.requestId, selectors) === false
+                )
+            ) {
                 jobs.push({
                     fn: htmlResponseFilterer,
                     args: [ selectors ],

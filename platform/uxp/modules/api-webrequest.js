@@ -1127,6 +1127,13 @@ const WebRequestService = class {
         return filter;
     }
 
+    // The channel of a request whose response hasn't started yet, as for
+    // filterResponseData(): browser.uxp.stopScripts() (api-content.js).
+    channelOf(requestId) {
+        const request = this.live.get(String(requestId));
+        return request !== undefined && request.channel !== null ? request.channel : null;
+    }
+
     // A web page loading one of the extension's web-accessible resources,
     // seen by Extension.jsm's content policy: onBeforeRequest only, its
     // blocking listeners answered on the spot -- as Firefox 52 did for any
