@@ -750,7 +750,28 @@ const WebRequestService = class {
                 return null;
             }
         }
-        return { channel, loadInfo, browser, details: null };
+        // details: its baseDetails(), url: its URL, parsed; made once.
+        return { channel, loadInfo, browser, details: null, url: null };
+    }
+
+    // The request of a response, as its request was seen and traced at
+    // http-on-modify-request (see traceRequest()): its details are not
+    // made again. Null for the others (not traced: WebSocket, a request
+    // older than this service), which go through requestOf() again.
+    tracedRequestOf(channel) {
+        let request;
+        try {
+            const bag = channel.QueryInterface(Ci.nsIPropertyBag2);
+            if ( bag.hasKey(REQUEST_ID_KEY) === false ) { return null; }
+            request = this.live.get(bag.getPropertyAsAString(REQUEST_ID_KEY));
+        } catch {
+            return null;
+        }
+        // After a redirect, the ID is the new channel's too.
+        if ( request === undefined || request.channel !== channel ) { return null; }
+        // Known once connected (see proxyInfoOf()).
+        request.details.proxyInfo = proxyInfoOf(channel);
+        return request;
     }
 
     browserOf(channel, loadInfo) {
@@ -817,6 +838,7 @@ const WebRequestService = class {
             cookieStoreId: 'firefox-default',
             proxyInfo: proxyInfoOf(channel),
         });
+        request.url = new URL(url);
         return request.details;
     }
 
@@ -859,29 +881,37 @@ const WebRequestService = class {
     }
 
     // Calls the event's matching listeners; returns the page values that
-    // blocking listeners returned.
+    // blocking listeners returned. A listener's filter is matched first:
+    // the event's details -- `extra`, its own fields, or a function which
+    // reads them from the channel -- are made only for listeners which get
+    // them, once for all of them.
     dispatch(name, request, extra = null) {
         const manager = this.events[name];
         if ( manager.hasListeners === false ) { return []; }
         const results = [];
-        let base = null;
-        let url = null;
+        const base = this.baseDetails(request);
+        let details = null;
         for ( const { context, fn, extra: args } of manager.listeners() ) {
             if ( context.unloaded ) { continue; }
-            if ( base === null ) {
-                base = Object.assign({}, this.baseDetails(request), extra, { timeStamp: Date.now() });
-                url = new URL(base.url);
-            }
             const spec = this.specOf(args);
-            if ( spec.matches(base, url) === false ) { continue; }
-            const details = Object.assign({}, base);
-            if ( spec.requestHeaders ) {
-                details.requestHeaders = headersOf(request.channel, 'visitRequestHeaders');
+            if ( spec.matches(base, request.url) === false ) { continue; }
+            if ( details === null ) {
+                details = Object.assign({}, base,
+                    typeof extra === 'function' ? extra() : extra,
+                    { timeStamp: Date.now() }
+                );
             }
-            if ( spec.responseHeaders ) {
-                details.responseHeaders = headersOf(request.channel, 'visitResponseHeaders');
+            let given = details;
+            if ( spec.requestHeaders || spec.responseHeaders ) {
+                given = Object.assign({}, details);
+                if ( spec.requestHeaders ) {
+                    given.requestHeaders = headersOf(request.channel, 'visitRequestHeaders');
+                }
+                if ( spec.responseHeaders ) {
+                    given.responseHeaders = headersOf(request.channel, 'visitResponseHeaders');
+                }
             }
-            const value = context.callPage(fn, [ context.cloneOut(details) ]);
+            const value = context.callPage(fn, [ context.cloneOut(given) ]);
             if ( spec.blocking && value !== undefined && value !== null ) {
                 results.push({ context, value });
             }
@@ -1017,7 +1047,7 @@ const WebRequestService = class {
     }
 
     onExamineResponse(channel) {
-        const request = this.requestOf(channel);
+        const request = this.tracedRequestOf(channel) || this.requestOf(channel);
         if ( request === null ) { return; }
         const response = responseDetailsOf(channel);
         const outcome = this.outcomeOf(this.dispatch('onHeadersReceived', request, response));
@@ -1092,7 +1122,7 @@ const WebRequestService = class {
         this.forget(request);
         try {
             if ( Components.isSuccessCode(request.channel.status) === false ) { return; }
-            this.dispatch('onResponseStarted', request, responseDetailsOf(request.channel));
+            this.dispatch('onResponseStarted', request, ( ) => responseDetailsOf(request.channel));
         } catch (ex) {
             Cu.reportError(ex);
         }
@@ -1103,7 +1133,7 @@ const WebRequestService = class {
         try {
             if ( status === Cr.NS_BINDING_REDIRECTED ) { return; }
             if ( Components.isSuccessCode(status) ) {
-                this.dispatch('onCompleted', request, responseDetailsOf(request.channel));
+                this.dispatch('onCompleted', request, ( ) => responseDetailsOf(request.channel));
             } else {
                 this.dispatch('onErrorOccurred', request, {
                     error: errorNameOf(status),
@@ -1150,6 +1180,7 @@ const WebRequestService = class {
             loadInfo: null,
             browser,
             details: Object.assign({ requestId: String(nextRequestId++) }, details),
+            url: new URL(details.url),
         };
         const { sync } = this.outcomeOf(this.dispatch('onBeforeRequest', request));
         return sync.some(result => result !== null && typeof result === 'object' && result.cancel === true);
