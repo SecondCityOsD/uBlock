@@ -299,8 +299,10 @@ const CosmeticFilteringEngine = function() {
         mru: new MRUCache(16)
     };
     // [uBlock-UXP] Made when a page first needs them, or before that once
-    // uBO is idle.
+    // uBO is idle. `sharing`: undefined until then, false if the browser
+    // doesn't share them (see sharedGenerics()).
     this.shared = undefined;
+    this.sharing = undefined;
     this.shareTimer = vAPI.defer.create(( ) => { this.sharedGenerics(); });
 
     this.reset();
@@ -757,7 +759,16 @@ CosmeticFilteringEngine.prototype.sharedGenerics = function() {
     if ( this.shared !== undefined ) { return this.shared; }
     if ( this.frozen !== true || this.lowlyGeneric.size === 0 ) { return; }
     const { uxp } = browser;
-    if ( uxp === undefined ) { return; }
+    if ( uxp === undefined || this.sharing === false ) { return; }
+    // Should the browser not share their rules between pages, as it does
+    // (see SharedSheets in api-content.js): uBO's own way, from then on.
+    if ( this.sharing === undefined ) {
+        this.sharing = true;
+        uxp.onSheetsNotShared?.addListener(( ) => {
+            this.sharing = false;
+            this.unshareGenerics();
+        });
+    }
 
     // The exceptions of all sites, and those for some sites only
     const exceptedEverywhere = new Set();

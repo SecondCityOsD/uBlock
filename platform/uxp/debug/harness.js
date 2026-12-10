@@ -1321,6 +1321,33 @@ const checkScriptletLookup = async function(µb, port) {
     return out;
 };
 
+// Should the browser stop sharing style rules between documents, the layer
+// tells uBO (SharedSheets in api-content.js): pages then get the generic
+// filters as uBO gives them without shared sheets, in sheets of their own.
+const SHEETS_NOT_SHARED_EXPECTED = {
+    generic: 'hidden',
+    genericBy: 'own sheet',
+    highGeneric: 'hidden',
+    highGenericBy: 'own sheet',
+};
+
+const checkSheetsNotShared = async function(ext, port) {
+    ext.contentScripts.sharedSheets.onNotShared.fire();
+    const page = await openTab(`http://${COSMETIC_HOST}:${port}/cosmetic.html`);
+    const expected = JSON.stringify(SHEETS_NOT_SHARED_EXPECTED);
+    const stateOf = ( ) => {
+        const { page: state } = cosmeticState(page.doc);
+        return Object.fromEntries(Object.keys(SHEETS_NOT_SHARED_EXPECTED).map(key => [ key, state[key] ]));
+    };
+    try {
+        await waitFor(( ) => JSON.stringify(stateOf()) === expected, 15000, 'the generic filters without shared sheets');
+    } catch {
+    }
+    const out = stateOf();
+    page.close();
+    return out;
+};
+
 // As SCRIPTLET_RECORDER records it, with the scriptlets at work.
 const SCRIPTLETS_EXPECTED = {
     scriptlet: 'true',
@@ -1339,6 +1366,7 @@ const COSMETIC_EXPECTED = {
         genericBy: 'shared sheet',
         highGeneric: 'hidden',
         highGenericBy: 'shared sheet',
+        agentRules: 'shared',
         procedural: 'hidden',
         proceduralOther: 'shown',
         ...SCRIPTLETS_EXPECTED,
@@ -1371,6 +1399,23 @@ const hidingSheetOf = function(doc, id) {
     return out;
 };
 
+// Whether Gecko files a document's agent-level rules, the shared sheets'
+// among them, once for it and the other documents with the same agent
+// sheets (here, its frames): what makes the shared sheets cheap. A future
+// UXP may stop doing so; the layer checks it too, its own way (see
+// SharedSheets in api-content.js).
+const agentRulesOf = function(doc) {
+    try {
+        const shared = doc.defaultView
+            .QueryInterface(Ci.nsIInterfaceRequestor)
+            .getInterface(Ci.nsIDOMWindowUtils)
+            .hasRuleProcessorUsedByMultipleStyleSets(Ci.nsIStyleSheetService.AGENT_SHEET);
+        return shared ? 'shared' : 'own';
+    } catch (ex) {
+        return String(ex);
+    }
+};
+
 const cosmeticState = function(doc) {
     const display = (d, id) => {
         const el = d && d.getElementById(id);
@@ -1396,6 +1441,7 @@ const cosmeticState = function(doc) {
             genericBy: hidingSheetOf(doc, 'generic'),
             highGeneric: display(doc, 'highGeneric'),
             highGenericBy: hidingSheetOf(doc, 'highGeneric'),
+            agentRules: agentRulesOf(doc),
             procedural: display(doc, 'procedural'),
             proceduralOther: display(doc, 'procOk'),
             ...scriptlets(doc),
@@ -1602,6 +1648,14 @@ const runCosmetic = async function() {
             Services.obs.removeObserver(documentObserver, topic);
         }
         report.cosmetic = cosmeticState(doc);
+        // The layer's own check of the same, 10 s after uBO's first shared
+        // sheet.
+        const { sharedSheets } = ext.contentScripts;
+        try {
+            await waitFor(( ) => sharedSheets.verdict !== null, 20000, 'the shared sheets check');
+        } catch {
+        }
+        report.sheetsChecked = String(sharedSheets.verdict);
         report.requestIdleCallback = typeof Cu.waiveXrays(doc.defaultView).requestIdleCallback;
         report.contentScripts = contentScriptStates(ext);
         const tabId = ext.tabTracker.getId(page.tab.linkedBrowser);
@@ -1613,6 +1667,8 @@ const runCosmetic = async function() {
         report.api = await checkContentAPIs(bgWindow, tabId, doc);
         page.close();
         report.scriptletLookup = await checkScriptletLookup(µb, server.port);
+        // Last: it lasts the session.
+        report.sheetsNotShared = await checkSheetsNotShared(ext, server.port);
     } catch (ex) {
         failure = String(ex);
     }
@@ -1627,6 +1683,9 @@ const runCosmetic = async function() {
         cosmetic: report.cosmetic && verdicts(report.cosmetic, COSMETIC_EXPECTED),
         scriptletLookup: report.scriptletLookup &&
             verdicts(report.scriptletLookup, SCRIPTLET_LOOKUP_EXPECTED),
+        sheetsChecked: report.sheetsChecked === 'shared' ? 'PASS' : `FAIL: ${report.sheetsChecked}`,
+        sheetsNotShared: report.sheetsNotShared &&
+            verdicts(report.sheetsNotShared, SHEETS_NOT_SHARED_EXPECTED),
         api: api && verdicts(api, API_EXPECTED),
         requestIdleCallback: report.requestIdleCallback,
         contentScripts: report.contentScripts,

@@ -39,9 +39,10 @@
 //
 // Loaded into Extension.jsm's global (see there).
 
-/* global Blob, Cc, Ci, Cr, Cu, Services, NetUtil, URL, NAME_PREFIX, dispatch,
-          dispatchSoon, MatchPattern, windowUtilsOf, Context, EventManager,
-          ExtensionError, PageValue, apiSync, apiAsync, injectAPI */
+/* global Blob, Cc, Ci, Cr, Cu, Services, NetUtil, URL, NAME_PREFIX, XUL_NS,
+          dispatch, dispatchSoon, MatchPattern, windowUtilsOf, Context,
+          EventManager, ExtensionError, PageValue, apiSync, apiAsync,
+          injectAPI, setTimeout, clearTimeout */
 /* exported createContentAPIs */
 
 'use strict';
@@ -218,6 +219,23 @@ const removeSheetFrom = function(utils, sheet) {
 // A sheet is known by a name, a CSS comment, which insertCSS() and
 // removeCSS() take as their `code`: it stands for the sheet wherever uBO
 // passes the text of one around.
+//
+// That documents share the rules Gecko files from the sheets, and not only
+// the sheets, is the engine's own doing (RuleProcessorCache: documents
+// whose agent sheets are the same objects share one rule processor), which
+// a future UXP may change: each document would then file them on its own,
+// 3 MB each. Checked once a session, a while after the first sheet is
+// registered: two blank frames of our own (in the background page's host
+// document, see BackgroundPage in Extension.jsm) are given the sheet, and
+// Gecko tells whether they share their rules
+// (nsIDOMWindowUtils.hasRuleProcessorUsedByMultipleStyleSets(), there for
+// its own tests): about 12 ms. Not pages: theirs differ in their agent
+// sheets (an inline SVG or MathML adds one, other add-ons may add theirs),
+// and then don't share, as they shouldn't. Not shared: the extension is
+// told (browser.uxp.onSheetsNotShared), and uBO stops using shared sheets.
+// The check not there any more: nothing changes.
+
+const SHARING_CHECK_DELAY = 10000;
 
 const SharedSheets = class {
     constructor(scripts) {
@@ -225,6 +243,17 @@ const SharedSheets = class {
         this.sheets = new Map();
         this.retired = new Set();
         this.serial = 0;
+        // null until checked: 'shared', 'not shared', or why it couldn't
+        // tell.
+        this.verdict = null;
+        this.checkTimer = null;
+        this.onNotShared = new EventManager('uxp.onSheetsNotShared');
+    }
+
+    stop() {
+        if ( this.checkTimer === null ) { return; }
+        clearTimeout(this.checkTimer);
+        this.checkTimer = null;
     }
 
     register(css) {
@@ -234,6 +263,7 @@ const SharedSheets = class {
         const name = `/* shared sheet ${++this.serial} */`;
         this.sheets.set(name, agentSheetOf(name + css));
         this.forgetRetired();
+        this.checkSoon();
         return name;
     }
 
@@ -257,6 +287,45 @@ const SharedSheets = class {
 
     get(name) {
         return this.sheets.get(name);
+    }
+
+    checkSoon() {
+        if ( this.verdict !== null || this.checkTimer !== null ) { return; }
+        this.checkTimer = setTimeout(( ) => {
+            this.checkTimer = null;
+            this.verdict = this.checkSharing();
+            if ( this.verdict !== 'not shared' ) { return; }
+            Cu.reportError('This browser does not share style rules between pages: generic cosmetic filters now go to each page in its own sheet');
+            this.onNotShared.fire();
+        }, SHARING_CHECK_DELAY);
+    }
+
+    checkSharing() {
+        const sheet = this.sheets.values().next().value;
+        const { background } = this.scripts.extension;
+        const host = background !== null && background.windowless !== null
+            ? background.windowless.document
+            : null;
+        if ( sheet === undefined || host === null ) { return 'nothing to check with'; }
+        const frames = [];
+        try {
+            for ( let i = 0; i < 2; i++ ) {
+                const frame = host.createElementNS(XUL_NS, 'iframe');
+                frame.setAttribute('type', 'content');
+                frame.setAttribute('src', 'about:blank');
+                host.documentElement.appendChild(frame);
+                frames.push(frame);
+            }
+            const utils = frames.map(frame => windowUtilsOf(frame.contentWindow));
+            for ( const u of utils ) { u.addSheet(sheet.object, sheet.type); }
+            return utils[0].hasRuleProcessorUsedByMultipleStyleSets(AGENT_SHEET)
+                ? 'shared'
+                : 'not shared';
+        } catch (ex) {
+            return String(ex);
+        } finally {
+            for ( const frame of frames ) { frame.remove(); }
+        }
     }
 };
 
@@ -1230,6 +1299,7 @@ const ContentScripts = class {
         for ( const topic of DOCUMENT_TOPICS ) {
             Services.obs.removeObserver(this.observer, topic);
         }
+        this.sharedSheets.stop();
         this.registered.clear();
         this.documentScripts.stop();
         this.pageScripts.stop();
@@ -1593,8 +1663,10 @@ const ContentScripts = class {
 const createContentAPIs = function(extension) {
     const scripts = new ContentScripts(extension);
     scripts.start();
+    extension.contentScripts = scripts;
     extension.elementLoads = scripts.elementLoads;
     extension.onShutdown(( ) => {
+        extension.contentScripts = null;
         extension.elementLoads = null;
         scripts.stop();
     });
@@ -1616,6 +1688,7 @@ const createContentAPIs = function(extension) {
         uxp: {
             onElementLoad: scripts.elementLoads.onElementLoad,
             onDocumentStart: scripts.documentScripts.onDocumentStart,
+            onSheetsNotShared: scripts.sharedSheets.onNotShared,
             registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),
             unregisterSheet: apiSync((context, name) => { scripts.sharedSheets.unregister(name); }),
             stopScripts: apiSync((context, requestId, filters) => {

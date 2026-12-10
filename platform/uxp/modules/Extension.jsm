@@ -784,6 +784,7 @@ var Extension = class {
         // Where uBO redirects requests to among its own files, until they
         // are: see ExtensionProtocol.isForeignRedirect().
         this.ownRedirects = new Set();
+        this.contentScripts = null;
         this.elementLoads = null;
         this.messaging = null;
         this.shutdownStarted = false;
