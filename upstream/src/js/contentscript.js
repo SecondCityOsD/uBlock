@@ -201,13 +201,33 @@ vAPI.SafeAnimationFrame = class {
                 this.fid = requestAnimationFrame(( ) => { this.onRAF(); } );
             }
             if ( this.tid === undefined ) {
-                this.tid = vAPI.setTimeout(( ) => { this.onSTO(); }, 20000);
+                this.tid = vAPI.setTimeout(( ) => { this.onSTO(); }, this.fallbackDelay());
             }
             return;
         }
         if ( this.fid === undefined && this.tid === undefined ) {
             this.tid = vAPI.setTimeout(( ) => { this.macroToMicro(); }, delay);
         }
+    }
+    // [uBlock-UXP] Gecko gives a document which wasn't in the last paint one
+    // animation frame a second (nsIDocument::ShouldThrottleFrameRequests()),
+    // so a document not painted yet is first painted with what uBO is about
+    // to hide, or waits up to a second for it. Until its first paint, the
+    // timer which backs the frame is a frame's time: whichever comes first
+    // does the job. Not in hidden documents (background tabs), nor past its
+    // first ten seconds: frames out of view are never painted. A document
+    // without its window any more has no paint count (it throws).
+    fallbackDelay() {
+        try {
+            if (
+                self.mozPaintCount === 0 && document.hidden === false &&
+                self.performance.now() < 10000
+            ) {
+                return 16;
+            }
+        } catch {
+        }
+        return 20000;
     }
     clear() {
         if ( this.fid !== undefined ) {
