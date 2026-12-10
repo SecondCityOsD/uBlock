@@ -20,9 +20,10 @@
 
 // Content scripts: the manifest's content_scripts, contentScripts.register(),
 // tabs.executeScript()/insertCSS()/removeCSS(), the tabs.sendMessage()/
-// tabs.connect() side of messaging, and the page elements which the
-// extension hides as they start loading (browser.uxp.onElementLoad, see
-// ElementLoads).
+// tabs.connect() side of messaging, the page elements which the extension
+// hides as they start loading (browser.uxp.onElementLoad, see ElementLoads),
+// and the scripts it gives each document as it starts
+// (browser.uxp.onDocumentStart, see DocumentScripts).
 //
 // As in Firefox, a document gets one content-script context: an Xray sandbox
 // whose prototype is the document's window, with the expanded principal
@@ -1059,6 +1060,135 @@ const ScriptStops = class {
 
 /******************************************************************************/
 
+// browser.uxp.onDocumentStart, not WebExtension API: a document of a tab, of
+// an http(s) or blob: address, starts -- its root element is in, none of
+// its own scripts has run. Listeners get { url, topURL }: the document's
+// address (a blob:'s origin), and for a frame its top page's (or its
+// origin's); and may answer with scripts for that document alone:
+// { key, isolated, main }, code for the content-script sandbox and for the
+// page's own global, which run after the declared content scripts and
+// before the registered ones. uBO gives each document the scriptlets which
+// apply to it (uxp-scriptlets.js), instead of registering per site all
+// those which may.
+//
+// The code of a key is read once and kept, the most recently used last: a
+// listener answers the same key for the same code, and many documents get
+// the same. About:blank and srcdoc documents get nothing: scriptlets
+// never run in them (their location's origin is "null").
+
+const DOCUMENT_SCRIPTS_MAX = 32;
+
+const DocumentScripts = class {
+    constructor(scripts) {
+        this.scripts = scripts;
+        this.onDocumentStart = new EventManager('uxp.onDocumentStart', {
+            onLastListener: ( ) => { this.forget(); },
+        });
+        // key -> { isolated, page, url }
+        this.known = new Map();
+    }
+
+    // The address listeners are told of a document, if they are asked.
+    urlOf(urls) {
+        if ( this.onDocumentStart.hasListeners === false ) { return null; }
+        let url = urls.url;
+        if ( url !== null && url.protocol === 'blob:' ) { url = urls.originURL; }
+        if ( url === null || /^https?:$/.test(url.protocol) === false ) { return null; }
+        return url;
+    }
+
+    // The scripts the listeners give the window's new document.
+    ask(win, url, isTop) {
+        const details = { url: url.href, topURL: null };
+        if ( isTop === false ) {
+            try {
+                const top = documentURLsOf(win.top.document);
+                const topURL = top.url !== null && /^https?:$/.test(top.url.protocol)
+                    ? top.url
+                    : top.originURL;
+                details.topURL = topURL !== null ? topURL.href : null;
+            } catch (ex) {
+                Cu.reportError(ex);
+            }
+        }
+        const out = [];
+        for ( const { context, value } of this.onDocumentStart.fire(details) ) {
+            try {
+                const entry = this.entryOf(context, value);
+                if ( entry !== null ) { out.push(entry); }
+            } catch (ex) {
+                Cu.reportError(ex);
+            }
+        }
+        return out;
+    }
+
+    // A listener's answer, read from its page: the code only for a key not
+    // known yet.
+    entryOf(context, value) {
+        const answer = Cu.waiveXrays(value);
+        if ( answer === null || typeof answer !== 'object' ) { return null; }
+        const { key } = answer;
+        if ( typeof key !== 'string' ) { return null; }
+        let entry = this.known.get(key);
+        if ( entry !== undefined ) {
+            this.known.delete(key);
+        } else {
+            const { isolated, main } = answer;
+            entry = {
+                isolated: typeof isolated === 'string' ? isolated : null,
+                page: typeof main === 'string' ? this.scripts.pageScripts.acquire(main) : null,
+                url: context.url,
+            };
+            if ( this.known.size >= DOCUMENT_SCRIPTS_MAX ) {
+                this.release(this.known.keys().next().value);
+            }
+        }
+        this.known.set(key, entry);
+        return entry;
+    }
+
+    run(context, entries) {
+        if ( entries.length === 0 ) { return; }
+        context.whenReached('document_start', ( ) => {
+            for ( const entry of entries ) {
+                if ( context.unloaded ) { return; }
+                try {
+                    if ( entry.isolated !== null ) {
+                        context.evaluate(entry.isolated, entry.url);
+                    }
+                    if ( entry.page !== null && entry.page.holders !== 0 ) {
+                        context.evaluateInPage(entry.page.url);
+                    }
+                } catch (ex) {
+                    Cu.reportError(ex);
+                }
+            }
+        });
+    }
+
+    release(key) {
+        const entry = this.known.get(key);
+        if ( entry === undefined ) { return; }
+        this.known.delete(key);
+        if ( entry.page !== null ) {
+            this.scripts.pageScripts.release(entry.page);
+        }
+    }
+
+    forget() {
+        for ( const key of Array.from(this.known.keys()) ) {
+            this.release(key);
+        }
+    }
+
+    stop() {
+        this.known.clear();
+    }
+};
+
+/******************************************************************************/
+
 const ContentScripts = class {
     constructor(extension) {
         this.extension = extension;
@@ -1084,6 +1214,7 @@ const ContentScripts = class {
         this.pageScripts = new PageScripts();
         this.elementLoads = new ElementLoads(extension, this);
         this.scriptStops = new ScriptStops();
+        this.documentScripts = new DocumentScripts(this);
         this.observer = {
             observe: (subject, topic) => { this.observe(subject, topic); },
         };
@@ -1100,6 +1231,7 @@ const ContentScripts = class {
             Services.obs.removeObserver(this.observer, topic);
         }
         this.registered.clear();
+        this.documentScripts.stop();
         this.pageScripts.stop();
         this.scriptStops.stop();
     }
@@ -1150,22 +1282,28 @@ const ContentScripts = class {
     onNewDocument(win, fromParser) {
         const urls = documentURLsOf(win.document);
         const isTop = win.top === win;
-        const scripts = [];
-        for ( const script of this.declared ) {
-            if ( script.appliesTo(urls, isTop) ) { scripts.push(script); }
-        }
+        const declared = this.declared.filter(script => script.appliesTo(urls, isTop));
+        const registered = [];
         for ( const script of this.registered ) {
-            if ( script.appliesTo(urls, isTop) ) { scripts.push(script); }
+            if ( script.appliesTo(urls, isTop) ) { registered.push(script); }
         }
-        if ( scripts.length === 0 || this.isInTab(win) === false ) { return; }
+        const asked = this.documentScripts.urlOf(urls);
+        if ( declared.length === 0 && registered.length === 0 && asked === null ) { return; }
+        if ( this.isInTab(win) === false ) { return; }
         // An existing context without them was made by executeScript() & co.
         let context = fromParser ? null : this.existingContext(win);
         if ( context !== null && context.scriptsRun ) { return; }
+        const given = asked !== null ? this.documentScripts.ask(win, asked, isTop) : [];
+        if ( declared.length === 0 && registered.length === 0 && given.length === 0 ) { return; }
         if ( context === null ) {
             context = this.createContext(win);
         }
         context.scriptsRun = true;
-        for ( const script of scripts ) {
+        for ( const script of declared ) {
+            this.runScript(context, script);
+        }
+        this.documentScripts.run(context, given);
+        for ( const script of registered ) {
             this.runScript(context, script);
         }
     }
@@ -1477,6 +1615,7 @@ const createContentAPIs = function(extension) {
         // Not WebExtension API: what UXP offers besides.
         uxp: {
             onElementLoad: scripts.elementLoads.onElementLoad,
+            onDocumentStart: scripts.documentScripts.onDocumentStart,
             registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),
             unregisterSheet: apiSync((context, name) => { scripts.sharedSheets.unregister(name); }),
             stopScripts: apiSync((context, requestId, filters) => {

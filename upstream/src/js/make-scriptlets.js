@@ -57,7 +57,8 @@ function escapeForRegex(s) {
 
 /******************************************************************************/
 
-function compileRegexOrPathTarget(target) {
+// [uBlock-UXP] Exported: uxp-scriptlets.js tests targets as pages do.
+export function compileRegexOrPathTarget(target) {
     const isRegex = target.charCodeAt(0) === 0x2F /* / */;
     if ( isRegex === false ) {
         const pathPos = target.indexOf('/');

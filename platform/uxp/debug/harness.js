@@ -1126,6 +1126,9 @@ const runNetwork = async function() {
 // 127.0.0.1 and localhost (`@@://127.0.0.1$generichide`).
 
 const COSMETIC_HOST = 'uxp-cosmetic.test';
+// Sites of frames in the test site's pages, and a trusted one's.
+const FRAMED_HOST = 'uxp-framed.test';
+const TRUSTED_HOST = 'uxp-trusted.test';
 
 const COSMETIC_FILTERS = [
     `${COSMETIC_HOST}##.uxp-ad`,
@@ -1141,6 +1144,13 @@ const COSMETIC_FILTERS = [
     // A trusted scriptlet (user filters are trusted in this scenario): its
     // `when-visible:` lookup waits for the button's reveal.
     `${COSMETIC_HOST}##+js(trusted-click-element, when-visible:#uxpButton)`,
+    // For the frames of the test site's pages, whatever their site; for
+    // sites by a regex.
+    `${COSMETIC_HOST}>>##+js(set-constant, uxpAncestorValue, true)`,
+    '/^uxp-cosm[a-z]+\\.test$/##+js(set-constant, uxpRegexValue, true)',
+    // For those frames too, but not on the framed site.
+    `${COSMETIC_HOST}>>##+js(set-constant, uxpExceptedValue, true)`,
+    `${FRAMED_HOST}#@#+js(set-constant, uxpExceptedValue, true)`,
 ];
 
 // What each document's first script sees of the scriptlets. A 2000 ms
@@ -1227,9 +1237,88 @@ ${ad}
         return html('uxp-cosmetic-csp-frame', '<div id="ok" class="uxp-ok">ok</div>', 'uxp');
     case '/uxp-player':
         return { type: 'application/json', body: '{"uxpAdPlacements":[1],"ok":1}' };
+    // A frame of the test site, and one of another site; a trusted site's
+    // page with a frame of the test site.
+    case '/scriptlets.html':
+        return lookupPage(`<iframe id="sameSite" src="/scriptlets-frame.html"></iframe>
+<iframe id="crossSite"></iframe>
+<script>document.getElementById('crossSite').src = 'http://${FRAMED_HOST}:' + location.port + '/scriptlets-frame.html';</script>`);
+    case '/scriptlets-frame.html':
+        return lookupPage('frame');
+    case '/trusted.html':
+        return lookupPage(`<iframe id="frame"></iframe>
+<script>document.getElementById('frame').src = 'http://${COSMETIC_HOST}:' + location.port + '/scriptlets-frame.html';</script>`);
     default:
         return null;
     }
+};
+
+// Which scriptlets a document's first script sees: those of its site, of
+// its top page's (`>>`), of a regex.
+const lookupPage = body => ({
+    type: 'text/html; charset=utf-8',
+    body: `<!doctype html><html><head><meta charset="utf-8"><title>uxp-scriptlets</title>
+<script>{
+const results = document.documentElement.dataset;
+results.scriptlet = String(window.uxpScriptletValue);
+results.ancestor = String(window.uxpAncestorValue);
+results.regex = String(window.uxpRegexValue);
+results.excepted = String(window.uxpExceptedValue);
+}</script>
+</head><body>${body}</body></html>`,
+});
+
+// Firefox's: a frame's top page is the test site's, a page is not its own
+// top page; an exception for a site; and none in a trusted page. UXP has no
+// location.ancestorOrigins, which scriptlets read: given by the layer
+// (uxp-scriptlets.js).
+const SCRIPTLET_LOOKUP_EXPECTED = {
+    page: { scriptlet: 'true', ancestor: 'undefined', regex: 'true', excepted: 'undefined' },
+    sameSite: { scriptlet: 'true', ancestor: 'true', regex: 'true', excepted: 'true' },
+    crossSite: { scriptlet: 'undefined', ancestor: 'true', regex: 'undefined', excepted: 'undefined' },
+    inTrustedPage: { scriptlet: 'undefined', ancestor: 'undefined', regex: 'undefined', excepted: 'undefined' },
+};
+
+const checkScriptletLookup = async function(µb, port) {
+    const state = doc => {
+        const results = doc && doc.documentElement ? doc.documentElement.dataset : {};
+        return Object.fromEntries([ 'scriptlet', 'ancestor', 'regex', 'excepted' ].map(key =>
+            [ key, results[key] === undefined ? 'missing' : results[key] ]
+        ));
+    };
+    const frameDoc = (doc, id) => {
+        const frame = doc.getElementById(id);
+        return frame ? frame.contentDocument : null;
+    };
+    const out = {};
+    const page = await openTab(`http://${COSMETIC_HOST}:${port}/scriptlets.html`);
+    const read = ( ) => ({
+        page: state(page.doc),
+        sameSite: state(frameDoc(page.doc, 'sameSite')),
+        crossSite: state(frameDoc(page.doc, 'crossSite')),
+    });
+    try {
+        await waitFor(( ) => JSON.stringify(read()).includes('missing') === false, 10000, 'the frames');
+    } catch {
+    }
+    Object.assign(out, read());
+    page.close();
+    const trustedURL = `http://${TRUSTED_HOST}:${port}/trusted.html`;
+    µb.toggleTrustedStatus(trustedURL, 'site', true);
+    try {
+        // uBO hears of the change by a broadcast.
+        await sleep(500);
+        const trusted = await openTab(trustedURL);
+        try {
+            await waitFor(( ) => JSON.stringify(state(frameDoc(trusted.doc, 'frame'))).includes('missing') === false, 10000, 'the frame');
+        } catch {
+        }
+        out.inTrustedPage = state(frameDoc(trusted.doc, 'frame'));
+        trusted.close();
+    } finally {
+        µb.toggleTrustedStatus(trustedURL, 'site', false);
+    }
+    return out;
 };
 
 // As SCRIPTLET_RECORDER records it, with the scriptlets at work.
@@ -1523,6 +1612,7 @@ const runCosmetic = async function() {
             : null;
         report.api = await checkContentAPIs(bgWindow, tabId, doc);
         page.close();
+        report.scriptletLookup = await checkScriptletLookup(µb, server.port);
     } catch (ex) {
         failure = String(ex);
     }
@@ -1535,6 +1625,8 @@ const runCosmetic = async function() {
     report.summary = {
         app: `${Services.appinfo.name} ${Services.appinfo.version}`,
         cosmetic: report.cosmetic && verdicts(report.cosmetic, COSMETIC_EXPECTED),
+        scriptletLookup: report.scriptletLookup &&
+            verdicts(report.scriptletLookup, SCRIPTLET_LOOKUP_EXPECTED),
         api: api && verdicts(api, API_EXPECTED),
         requestIdleCallback: report.requestIdleCallback,
         contentScripts: report.contentScripts,
@@ -4656,7 +4748,7 @@ const SCENARIO_USER_SETTINGS = {
 
 // Test pages served under a name of their own (network.dns.localDomains).
 const SCENARIO_HOSTS = {
-    cosmetic: COSMETIC_HOST,
+    cosmetic: `${COSMETIC_HOST},${FRAMED_HOST},${TRUSTED_HOST}`,
     filtering: `${FILTERING_HOST},${SCRIPTS_HOST}`,
     guards: [
         GUARDS_HOST, GUARDS_OTHER_HOST, GUARDS_API_HOST, GUARDS_AD_HOST, GUARDS_SCRIPT_HOST,

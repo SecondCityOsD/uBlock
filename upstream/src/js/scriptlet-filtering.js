@@ -24,7 +24,6 @@
 import '../lib/regexanalyzer/regex.js';
 
 import * as makeScriptlets from './make-scriptlets.js';
-import * as scripting from './vapi-scripting.js';
 
 import { domainFromHostname, hostnameFromURI } from './uri-utils.js';
 
@@ -34,6 +33,9 @@ import cacheStorage from './cachestorage.js';
 import logger from './logger.js';
 import { onBroadcast } from './broadcast.js';
 import { redirectEngine } from './redirect-engine.js';
+// [uBlock-UXP] On UXP, each document is given the scriptlets which apply to
+// it, as it starts (uxp-scriptlets.js); elsewhere vapi-scripting.js's.
+import { scripting } from './uxp-scriptlets.js';
 import { sessionFirewall } from './filtering-engines.js';
 import µb from './background.js';
 
@@ -147,7 +149,7 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
         cacheStorage.remove('makescriptletsCommitResult');
         await scripting.start((...args) =>
             this.getContentScripts(...args)
-        );
+        , this); // [uBlock-UXP]
         this.#startListening();
     }
 
@@ -187,9 +189,11 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
     getContentScripts(url, options = {}) {
         const hostname = hostnameFromURI(url);
         const domain = domainFromHostname(hostname);
-        const map = this.scriptletDB.retrieveOne(hostname, domain);
+        // [uBlock-UXP] Or those chosen for a document (uxp-scriptlets.js).
+        const map = options.scriptlets ??
+            this.scriptletDB.retrieveOne(hostname, domain);
         // [uBlock-UXP] reset() keeps the functions of all scriptlets used so
-        // far, and the code of each site came with them.
+        // far, and the code of each document came with them.
         makeScriptlets.resetFramework();
         for ( const [ rawargs, details ] of map ) {
             details.args = JSON.parse(rawargs);
