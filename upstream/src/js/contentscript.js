@@ -1212,7 +1212,7 @@ vAPI.DOMFilterer = class {
     };
 
     // [uBlock-UXP] The generic filters are in style sheets which pages share
-    // (see sharedGenerics() in cosmetic-filtering.js): nothing to survey, but
+    // (see uxp-shared-generics.js): nothing to survey, but
     // for the few filters which are only added to a page once it has the key
     // they need.
     const watch = details => {

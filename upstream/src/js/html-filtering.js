@@ -19,6 +19,8 @@
     Home: https://github.com/gorhill/uBlock
 */
 
+// [uBlock-UXP]
+import { ScriptStops } from './uxp-script-stops.js';
 import { StaticExtFilteringHostnameDB } from './static-ext-filtering-db.js';
 import { entityFromHostname } from './uri-utils.js';
 import logger from './logger.js';
@@ -29,9 +31,6 @@ import µb from './background.js';
 
 const pselectors = new Map();
 const duplicates = new Set();
-// [uBlock-UXP] selector -> what browser.uxp.stopScripts() takes, or null (see
-// htmlFilteringEngine.stopScripts())
-const scriptStops = new Map();
 
 const filterDB = new StaticExtFilteringHostnameDB();
 
@@ -445,54 +444,12 @@ htmlFilteringEngine.apply = function(doc, details, selectors) {
     return modified;
 };
 
-// [uBlock-UXP] HTML filtering holds a page back until all of it has come,
-// to take elements out of it before the browser has any. Most HTML filters
-// only take out an inline script by its text (##^script:has-text(...)): on
-// UXP, the page itself can stop it, just before it would run
-// (browser.uxp.stopScripts(), our layer's). So when all of a page's HTML
-// filters are of that kind, the page isn't held back: true then. Not while
-// the logger is open: it lists what HTML filters take out.
-//
-// The kind: `script`, with attributes, an id or classes, and has-text tasks,
-// whose regexes are as PSelectorHasTextTask makes them. Others, as a script
-// with a src (`script[src*="ads."]`), which HTML filtering keeps from being
-// fetched, stay with it.
-
-const reScriptOnly = /^script(?:\[[^\]]+\]|[#.][\w-]+)*$/;
-
-const scriptStopOf = function(selector) {
-    let stop = scriptStops.get(selector);
-    if ( stop !== undefined ) { return stop; }
-    stop = null;
-    const o = JSON.parse(selector);
-    if (
-        typeof o.selector === 'string' && reScriptOnly.test(o.selector) &&
-        Array.isArray(o.tasks) && o.tasks.length !== 0 &&
-        o.tasks.every(task => task[0] === 'has-text')
-    ) {
-        stop = {
-            selector: o.selector,
-            needles: o.tasks.map(task => {
-                const { source, flags } = regexFromString(task[1]);
-                return { source, flags };
-            }),
-        };
-    }
-    scriptStops.set(selector, stop);
-    return stop;
-};
+// [uBlock-UXP] Whether the page's HTML filters only stop inline scripts,
+// which UXP's pages do themselves (see uxp-script-stops.js).
+const scriptStops = new ScriptStops(regexFromString);
 
 htmlFilteringEngine.stopScripts = function(requestId, selectors) {
-    const uxp = self.browser?.uxp;
-    if ( typeof uxp?.stopScripts !== 'function' ) { return false; }
-    if ( selectors.plains.size !== 0 || logger.enabled ) { return false; }
-    const filters = [];
-    for ( const selector of selectors.procedurals ) {
-        const stop = scriptStopOf(selector);
-        if ( stop === null ) { return false; }
-        filters.push(stop);
-    }
-    return uxp.stopScripts(requestId, filters) === true;
+    return scriptStops.stop(requestId, selectors);
 };
 
 htmlFilteringEngine.toSelfie = function() {
