@@ -79,6 +79,9 @@ const subjectOf = selector => {
 };
 
 const reFiled = /^[a-z]|[.#]/i;
+// A class or an id which can't be one for UXP (`#-`) would void the rule it
+// shares with others.
+const reNamed = /^[.#](?:--|-?(?:[a-z_\\]|[^\x00-\x7f]))/i;
 const reShowingStyle = /\bdisplay\s*:\s*(?!none\b)/;
 const reSelectorTokens = /[.#][\w-]+/g;
 
@@ -195,7 +198,7 @@ export class SharedGenerics {
             for ( const selector of selectors.split(',\n') ) {
                 if ( exceptedEverywhere.has(selector) ) { continue; }
                 const key = this.keyFromSelector(selector);
-                const isSimple = selector === key;
+                const isSimple = selector === key && reNamed.test(selector);
                 if ( isSimple === false && reFiled.test(subjectOf(selector)) === false ) {
                     searching.set(selector, {
                         key: key.charAt(0) + self.CSS.escape(key.slice(1)),

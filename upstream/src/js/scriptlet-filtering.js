@@ -236,9 +236,11 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             scriptletGlobals.bcSecret = vAPI.generateSecret(3);
             scriptletGlobals.logLevel = this.logLevel;
         }
-        if ( result.ISOLATED ) {
+        // [uBlock-UXP] With the logger open, also for what the page's
+        // scriptlets tell it, when they are all which the document has.
+        if ( result.ISOLATED || scriptletGlobals.bcSecret ) {
             out.debug = µb.hiddenSettings.debugIsolatedScriptlets;
-            out.isolatedCode = assembleIsolatedWorldWrapper(result.ISOLATED.code, out);
+            out.isolatedCode = assembleIsolatedWorldWrapper(result.ISOLATED?.code, out);
         }
         if ( result.MAIN ) {
             out.debug = µb.hiddenSettings.debugMainScriptlets;

@@ -138,10 +138,11 @@ const DocumentScriptlets = class {
         if ( this.bailsOut(top !== null ? `${top.origin}/` : url) ) { return; }
         const own = namesOf(hostname);
         own.path = new URL(url).pathname;
-        const doc = { own, top: top !== null ? namesOf(top.hostname) : null };
+        const topNames = top !== null ? namesOf(hostnameFromURI(top.href)) : null;
+        const doc = { own, top: topNames };
         const chosen = this.choose(hostname, doc);
         if ( chosen.length === 0 ) { return; }
-        const choice = chosen.sort().join('\n');
+        const choice = chosen.join('\n');
         let code = this.code.get(choice);
         if ( code !== undefined ) {
             this.code.delete(choice);
@@ -221,11 +222,17 @@ const DocumentScriptlets = class {
         let matcher = this.matchers.get(target);
         if ( matcher === undefined ) {
             const { needle, hn, pn } = compileRegexOrPathTarget(target);
-            matcher = {
-                needle,
-                hn: new RegExp(hn),
-                pn: pn !== undefined ? new RegExp(pn) : null,
-            };
+            try {
+                matcher = {
+                    needle,
+                    hn: new RegExp(hn),
+                    pn: pn !== undefined ? new RegExp(pn) : null,
+                };
+            } catch {
+                // Cut in two at the first `\/`, a regex may not be one
+                // anymore: no document is its target.
+                matcher = { needle, hn: /(?!)/, pn: null };
+            }
             this.matchers.set(target, matcher);
         }
         return matcher;
