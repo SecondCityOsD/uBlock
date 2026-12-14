@@ -77,7 +77,7 @@ const parentFrameIdOf = win => win.top === win ? -1 : frameIdOf(win.parent);
 
 const documentURLOf = function(win) {
     try {
-        return win.document.documentURI;
+        return win.document.documentURIObject.asciiSpec;
     } catch {
     }
     return '';
@@ -99,7 +99,7 @@ const requestURLOf = function(request) {
                 return original.spec;
             }
         }
-        return uri.spec;
+        return uri.asciiSpec;
     } catch {
     }
     return '';
@@ -181,6 +181,9 @@ const TabTracker = class {
         // The docShells listened to (see docShellOf()): a tab moved to
         // another window keeps its docShell, and so its listener.
         this.listenedDocShells = new WeakSet();
+        // Every docShell a tab ever had: one which a new window comes with
+        // is a tab moved there, not a page's popup.
+        this.knownDocShells = new WeakSet();
         this.windowWatcher = {
             observe: (subject, topic) => { this.onWindowWatcher(subject, topic); },
         };
@@ -320,7 +323,7 @@ const TabTracker = class {
         const browser = tab.linkedBrowser;
         const win = tab.ownerGlobal;
         const pending = tab.hasAttribute('pending');
-        const url = browser.currentURI ? browser.currentURI.spec : 'about:blank';
+        const url = browser.currentURI ? browser.currentURI.asciiSpec : 'about:blank';
         let loading = false;
         try {
             loading = pending === false && browser.webProgress.isLoadingDocument;
@@ -390,7 +393,7 @@ const TabTracker = class {
 
     // Windows and tab events
 
-    attachWindow(win) {
+    attachWindow(win, isNew = false) {
         if ( this.windows.has(win) ) { return; }
         this.windows.add(win);
         const gBrowser = win.gBrowser;
@@ -399,11 +402,18 @@ const TabTracker = class {
         }
         gBrowser.addEventListener('DOMContentLoaded', this, true);
         gBrowser.addEventListener('DOMTitleChanged', this, true);
+        gBrowser.addEventListener('EndSwapDocShells', this, true);
         win.addEventListener('activate', this);
         win.addEventListener('deactivate', this);
         for ( const tab of gBrowser.tabs ) {
-            this.getId(tab.linkedBrowser);
-            this.attachBrowser(tab.linkedBrowser);
+            const browser = tab.linkedBrowser;
+            this.getId(browser);
+            // A page's popup in a window of its own.
+            const docShell = isNew ? docShellOf(browser) : null;
+            if ( docShell !== null && this.knownDocShells.has(docShell.key) === false ) {
+                this.awaitOpener(browser);
+            }
+            this.attachBrowser(browser);
         }
         this.selectedTabIds.set(win, this.getId(gBrowser.selectedBrowser));
         this.notifyChrome('onWindowAttached', [ win ]);
@@ -419,6 +429,7 @@ const TabTracker = class {
         }
         gBrowser.removeEventListener('DOMContentLoaded', this, true);
         gBrowser.removeEventListener('DOMTitleChanged', this, true);
+        gBrowser.removeEventListener('EndSwapDocShells', this, true);
         win.removeEventListener('activate', this);
         win.removeEventListener('deactivate', this);
         for ( const tab of gBrowser.tabs ) {
@@ -435,6 +446,7 @@ const TabTracker = class {
         if ( docShell === null || this.listenedDocShells.has(docShell.key) ) { return; }
         docShell.webProgress.addProgressListener(this.progressListener, PROGRESS_MASK);
         this.listenedDocShells.add(docShell.key);
+        this.knownDocShells.add(docShell.key);
     }
 
     detachBrowser(browser) {
@@ -486,7 +498,7 @@ const TabTracker = class {
         if ( topic === 'domwindowopened' ) {
             this.whenLoaded(win).then(ready => {
                 if ( ready === false || this.stopped ) { return; }
-                this.attachWindow(win);
+                this.attachWindow(win, true);
                 this.windowEvents.onCreated.fire(this.convertWindow(win));
             });
             return;
@@ -544,6 +556,16 @@ const TabTracker = class {
         case 'DOMTitleChanged':
             this.onTitleChanged(event.originalTarget);
             break;
+        // A tab moved to another window: its docShell goes to a new tab's
+        // browser there, once the old tab has closed (and the listener went).
+        // The opener it still has is no news.
+        case 'EndSwapDocShells': {
+            const browser = event.originalTarget;
+            if ( this.tabForBrowser(browser) === null ) { break; }
+            this.openerPending.delete(browser);
+            this.attachBrowser(browser);
+            break;
+        }
         case 'activate':
             this.onWindowFocus(event.currentTarget);
             break;
@@ -560,21 +582,31 @@ const TabTracker = class {
         this.getId(browser);
         this.attachBrowser(browser);
         this.tabEvents.onCreated.fire(this.convertTab(tab));
-        // window.opener is set once the opening script's window.open()
-        // returns.
-        this.openerPending.add(browser);
-        dispatch(( ) => { this.checkOpener(browser, ''); });
+        this.awaitOpener(browser);
     }
 
-    // webNavigation.onCreatedNavigationTarget: a tab opened by a page.
-    checkOpener(browser, url) {
+    // window.opener is set once the opening script's window.open() returns.
+    awaitOpener(browser) {
+        this.openerPending.add(browser);
+        dispatch(( ) => { this.checkOpener(browser); });
+    }
+
+    // webNavigation.onCreatedNavigationTarget: a tab opened by a page. One
+    // opened with `noopener` (window.open()'s, a link's) has no opener to
+    // tell it by: the first thing it loads (`url`, `request`) tells which
+    // page asked for it.
+    checkOpener(browser, url = '', request = null) {
         if ( this.openerPending.has(browser) === false ) { return; }
-        this.openerPending.delete(browser);
         let opener = null;
         try {
             opener = browser.contentWindow && browser.contentWindow.opener;
         } catch {
         }
+        if ( !opener ) {
+            if ( request === null || url === 'about:blank' ) { return; }
+            opener = this.windowAsking(browser, request);
+        }
+        this.openerPending.delete(browser);
         if ( !opener ) { return; }
         const sourceTabId = this.tabIdForBrowser(this.browserForContentWindow(opener));
         if ( sourceTabId === TAB_ID_NONE ) { return; }
@@ -583,9 +615,54 @@ const TabTracker = class {
             sourceFrameId: frameIdOf(opener),
             tabId: this.getId(browser),
             windowId: this.windowIdOf(browser.ownerGlobal),
-            url: url || browser.currentURI.spec,
+            url: url || browser.currentURI.asciiSpec,
             timeStamp: Date.now(),
         });
+    }
+
+    // The window, a page or a frame of one, whose script or link made
+    // `browser` load `request`: one with the load's principal, in a selected
+    // tab first, as a page opens tabs when clicked. Null for a load from
+    // the browser's own UI, or of a tab it restores.
+    windowAsking(browser, request) {
+        let principal = null;
+        try {
+            if ( (browser.webProgress.loadType & Ci.nsIDocShell.LOAD_CMD_HISTORY) !== 0 ) { return null; }
+            principal = request.QueryInterface(Ci.nsIChannel).loadInfo.triggeringPrincipal;
+        } catch {
+        }
+        if ( !principal || !principal.URI ) { return null; }
+        const isAsking = win => {
+            try {
+                return win.document.nodePrincipal.equals(principal);
+            } catch {
+            }
+            return false;
+        };
+        const find = win => {
+            if ( isAsking(win) ) { return win; }
+            for ( let i = 0; i < win.frames.length; i++ ) {
+                const found = find(win.frames[i]);
+                if ( found !== null ) { return found; }
+            }
+            return null;
+        };
+        const selected = [], others = [];
+        for ( const win of this.windows ) {
+            for ( const tab of win.gBrowser.tabs ) {
+                if ( tab.linkedBrowser === browser ) { continue; }
+                (tab.selected ? selected : others).push(tab.linkedBrowser);
+            }
+        }
+        for ( const candidate of [ ...selected, ...others ] ) {
+            let found = null;
+            try {
+                found = find(candidate.contentWindow);
+            } catch {
+            }
+            if ( found !== null ) { return found; }
+        }
+        return null;
     }
 
     onTabSelect(tab) {
@@ -620,7 +697,7 @@ const TabTracker = class {
         if ( tabId === TAB_ID_NONE ) { return; }
         this.navigationEvents.onDOMContentLoaded.fire({
             tabId,
-            url: doc.documentURI,
+            url: documentURLOf(win),
             frameId: frameIdOf(win),
             parentFrameId: parentFrameIdOf(win),
             timeStamp: Date.now(),
@@ -724,7 +801,7 @@ const TabTracker = class {
             }
             this.navigationEvents.onBeforeNavigate.fire(nav.details);
             if ( nav.details.frameId === 0 ) {
-                this.checkOpener(nav.browser, url);
+                this.checkOpener(nav.browser, url, request);
                 this.fireUpdated(this.tabForBrowser(nav.browser), { status: 'loading' });
             } else {
                 // UXP reports no location change for a subframe's initial
@@ -758,7 +835,7 @@ const TabTracker = class {
     }
 
     onLocationChange(webProgress, request, location, flags) {
-        const url = location ? location.spec : '';
+        const url = location ? location.asciiSpec : '';
         const nav = this.navigationDetails(webProgress, url);
         if ( nav === null ) { return; }
         const previous = this.locations.get(nav.win);
