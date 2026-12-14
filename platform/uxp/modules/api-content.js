@@ -738,7 +738,11 @@ const ContentContext = class extends Context {
 // ahead, as their document's (preloads), before it makes their elements
 // or while it waits for a script. So a document's own image loads are
 // asked about too while it is parsed, and images of a URL to hide are
-// looked for in the document, then among the elements the parser adds.
+// looked for in the document, then among the elements the parser adds:
+// a mutation observer says when, and those after the last one looked at are
+// new; all of them once it is done. Its records aren't read: one per node
+// the parser adds, each read through wrappers from here, they made a
+// 4,000-element page parse 3 times slower.
 //
 // Gecko checks a load more than once (a frame's from its docshell, then
 // from its channel; an image's from the image loader, then from its
@@ -847,7 +851,7 @@ const ElementLoads = class {
                 answers: new Map(),     // "type url" -> collapse
                 hidden: new Set(),      // the URLs of images to hide
                 scanning: false,
-                observer: null,
+                watched: false,         // the parser's images (watchParser())
             };
             this.documents.set(doc, state);
         }
@@ -901,7 +905,7 @@ const ElementLoads = class {
                 }
             });
         }
-        if ( state.observer === null && doc.readyState === 'loading' ) {
+        if ( state.watched === false && doc.readyState === 'loading' ) {
             this.watchParser(doc, state);
         }
     }
@@ -915,28 +919,25 @@ const ElementLoads = class {
         this.mark(image, true);
     }
 
+    // The parser adds elements in document order: the images after the
+    // last one looked at are new, but for those a page's script put before
+    // it, which the last look, at DOMContentLoaded, goes over them all for.
     watchParser(doc, state) {
-        const added = records => {
-            for ( const record of records ) {
-                for ( const node of record.addedNodes ) {
-                    if ( node.nodeType !== 1 ) { continue; }
-                    if ( node.localName === 'img' ) {
-                        this.hideImage(node, state);
-                    }
-                    if ( node.firstElementChild === null ) { continue; }
-                    for ( const image of node.getElementsByTagName('img') ) {
-                        this.hideImage(image, state);
-                    }
-                }
+        state.watched = true;
+        let seen = 0;
+        const look = from => {
+            const images = doc.images;
+            for ( let i = from; i < images.length; i++ ) {
+                this.hideImage(images[i], state);
             }
+            seen = images.length;
         };
-        const observer = new doc.defaultView.MutationObserver(added);
+        const observer = new doc.defaultView.MutationObserver(( ) => { look(seen); });
         observer.observe(doc, { childList: true, subtree: true });
-        state.observer = observer;
         const done = ( ) => {
             Services.els.removeSystemEventListener(doc, 'DOMContentLoaded', done, false);
-            added(observer.takeRecords());
             observer.disconnect();
+            look(0);
         };
         Services.els.addSystemEventListener(doc, 'DOMContentLoaded', done, false);
     }
