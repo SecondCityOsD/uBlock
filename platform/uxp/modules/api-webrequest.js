@@ -235,6 +235,74 @@ const compileSpec = function(args) {
 
 /******************************************************************************/
 
+// Gecko has a page's XMLHttpRequest, fetch() and `crossorigin` loads
+// checked against the server's CORS headers at every redirect, so one which
+// uBO asks for before there is any response fails the load: `removeparam=`
+// broke the request instead of cleaning its URL. The check lets through
+// Gecko's own redirects, told by a flag and by both channels having the same
+// URL: for the one redirect of `channel`, this stands between Gecko and the
+// check to make uBO's look like one. What the new URL answers is checked as
+// ever. A redirect to a `data:` URL passes only where no other site is
+// involved: the check wants an HTTP response then, and the load fails, as if
+// blocked.
+
+const OwnRedirect = class {
+    constructor(channel) {
+        this.callbacks = channel.notificationCallbacks;
+    }
+
+    getInterface(iid) {
+        return iid.equals(Ci.nsIChannelEventSink)
+            ? this
+            : this.callbacks.getInterface(iid);
+    }
+
+    asyncOnChannelRedirect(oldChannel, newChannel, flags, callback) {
+        newChannel.notificationCallbacks = this.callbacks;
+        try {
+            this.callbacks.getInterface(Ci.nsIChannelEventSink).asyncOnChannelRedirect(
+                OwnRedirect.channelAt(newChannel.URI, oldChannel),
+                newChannel,
+                flags | Ci.nsIChannelEventSink.REDIRECT_INTERNAL,
+                callback
+            );
+        } catch (ex) {
+            Components.returnCode = ex.result || Cr.NS_ERROR_ABORT;
+        }
+    }
+
+    static channelAt(URI, channel) {
+        return {
+            QueryInterface: XPCOMUtils.generateQI([ Ci.nsIRequest, Ci.nsIChannel ]),
+            URI,
+            originalURI: channel.originalURI,
+            name: channel.name,
+            status: channel.status,
+            loadFlags: channel.loadFlags,
+            loadGroup: channel.loadGroup,
+            loadInfo: channel.loadInfo,
+            notificationCallbacks: channel.notificationCallbacks,
+            isPending: ( ) => channel.isPending(),
+            cancel: status => { channel.cancel(status); },
+            suspend: ( ) => { channel.suspend(); },
+            resume: ( ) => { channel.resume(); },
+        };
+    }
+
+    static prepare(channel) {
+        const { loadInfo } = channel;
+        if ( loadInfo === null ) { return; }
+        if ( loadInfo.securityMode !== Ci.nsILoadInfo.SEC_REQUIRE_CORS_DATA_INHERITS ) { return; }
+        channel.notificationCallbacks = new OwnRedirect(channel);
+    }
+};
+OwnRedirect.prototype.QueryInterface = XPCOMUtils.generateQI([
+    Ci.nsIInterfaceRequestor,
+    Ci.nsIChannelEventSink,
+]);
+
+/******************************************************************************/
+
 // Wraps a channel's stream listener to see the response start and the end
 // of the request, whatever the outcome. Installed at request time, so it
 // also sees failures and requests the extension cancelled; once the response
@@ -250,6 +318,17 @@ const TracingListener = class {
         this.service = service;
         this.request = request;
         this.original = null;
+        this.Components = Components;
+    }
+
+    // What the rest of the chain refuses is passed on as its result: thrown
+    // again, each cancelled response would be an error in the console.
+    pass(method, args) {
+        try {
+            this.original[method](...args);
+        } catch (ex) {
+            this.Components.returnCode = ex.result || 0x80004005 /* NS_ERROR_FAILURE */;
+        }
     }
 
     reports(channel) {
@@ -260,20 +339,22 @@ const TracingListener = class {
         if ( this.reports(channel) ) {
             this.service.onResponseStarted(this.request);
         }
-        this.original.onStartRequest(channel, ...rest);
+        this.pass('onStartRequest', [ channel, ...rest ]);
     }
 
-    onDataAvailable(...args) {
-        this.original.onDataAvailable(...args);
+    // Called for each part of every response: passed on as it is.
+    onDataAvailable(request, context, stream, offset, count) {
+        try {
+            this.original.onDataAvailable(request, context, stream, offset, count);
+        } catch (ex) {
+            this.Components.returnCode = ex.result || 0x80004005 /* NS_ERROR_FAILURE */;
+        }
     }
 
     onStopRequest(channel, ...rest) {
-        try {
-            this.original.onStopRequest(channel, ...rest);
-        } finally {
-            if ( this.reports(channel) ) {
-                this.service.onRequestStopped(this.request, rest[rest.length - 1]);
-            }
+        this.pass('onStopRequest', [ channel, ...rest ]);
+        if ( this.reports(channel) ) {
+            this.service.onRequestStopped(this.request, rest[rest.length - 1]);
         }
     }
 };
@@ -692,7 +773,7 @@ const WebRequestService = class {
         if ( request.details !== null ) { return request.details; }
         const { channel, loadInfo, browser } = request;
         const type = typeOfPolicy(loadInfo.externalContentPolicyType);
-        let url = channel.URI.spec;
+        let url = channel.URI.asciiSpec;
         if ( type === 'websocket' ) {
             url = url.replace(/^http(s?):/, 'ws$1:');
         }
@@ -706,11 +787,16 @@ const WebRequestService = class {
         if ( type !== 'main_frame' ) {
             try {
                 const doc = loadInfo.loadingDocument;
-                if ( doc ) { documentUrl = doc.documentURI; }
+                if ( doc ) { documentUrl = doc.documentURIObject.asciiSpec; }
             } catch {
             }
-            if ( documentUrl === undefined && loadInfo.loadingPrincipal && loadInfo.loadingPrincipal.URI ) {
-                documentUrl = loadInfo.loadingPrincipal.URI.spec;
+            // A frame without a URL of its own (about:blank, about:srcdoc)
+            // is its parent's: uBO goes by the site whose frame it is.
+            if ( documentUrl === undefined || documentUrl.startsWith('about:') ) {
+                const principal = loadInfo.loadingPrincipal;
+                if ( principal && principal.URI ) {
+                    documentUrl = principal.URI.asciiSpec;
+                }
             }
         }
         const triggering = loadInfo.triggeringPrincipal;
@@ -725,7 +811,7 @@ const WebRequestService = class {
             method: channel.requestMethod,
             type,
         }, this.tabDetails(browser, type, windowId, parentWindowId), {
-            originUrl: triggering && triggering.URI ? triggering.URI.spec : undefined,
+            originUrl: triggering && triggering.URI ? triggering.URI.asciiSpec : undefined,
             documentUrl,
             incognito,
             cookieStoreId: 'firefox-default',
@@ -831,6 +917,13 @@ const WebRequestService = class {
             if ( result === null || typeof result !== 'object' ) { continue; }
             if ( result.cancel === true ) {
                 try {
+                    if ( phase === 'onHeadersReceived' ) {
+                        // Or Gecko keeps the cookies of what uBO blocked.
+                        channel.setResponseHeader('Set-Cookie', '', false);
+                    }
+                } catch {
+                }
+                try {
                     channel.cancel(Cr.NS_ERROR_ABORT);
                 } catch {
                 }
@@ -845,7 +938,12 @@ const WebRequestService = class {
                     if ( this.extension.isOwnURL(uri.spec) ) {
                         this.extension.ownRedirects.add(uri.spec);
                     }
+                    if ( phase === 'onBeforeRequest' ) {
+                        OwnRedirect.prepare(channel);
+                    }
                     channel.redirectTo(uri);
+                    // Its wrapper reports nothing more (see TracingListener).
+                    this.forget(request);
                     return true;
                 } catch (ex) {
                     Cu.reportError(ex);
@@ -957,7 +1055,7 @@ const WebRequestService = class {
         let redirectUrl;
         try {
             const location = request.channel.getResponseHeader('Location');
-            redirectUrl = Services.io.newURI(location, null, request.channel.URI).spec;
+            redirectUrl = Services.io.newURI(location, null, request.channel.URI).asciiSpec;
         } catch {
             return;
         }
@@ -1057,7 +1155,7 @@ const WebRequestService = class {
         }
         const details = Object.assign({
             requestId: String(nextRequestId++),
-            url: location.spec,
+            url: location.asciiSpec,
             method: 'GET',
             type,
         }, this.tabDetails(
@@ -1066,8 +1164,8 @@ const WebRequestService = class {
             win ? outerWindowIdOf(win) : 0,
             win && win.parent !== win ? outerWindowIdOf(win.parent) : 0
         ), {
-            originUrl: requestPrincipal && requestPrincipal.URI ? requestPrincipal.URI.spec : undefined,
-            documentUrl: requestOrigin ? requestOrigin.spec : undefined,
+            originUrl: requestPrincipal && requestPrincipal.URI ? requestPrincipal.URI.asciiSpec : undefined,
+            documentUrl: requestOrigin ? requestOrigin.asciiSpec : undefined,
             incognito,
             cookieStoreId: 'firefox-default',
             proxyInfo: null,
