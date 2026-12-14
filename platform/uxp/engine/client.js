@@ -36,7 +36,8 @@ const SLICE_LENGTH = 1 << 20;
 // In a value to store, what stands for a text sent ahead (as worker.js's).
 const TEXT_MARK = '\u0000uxp-text';
 
-// How long a request may wait for its answer.
+// How long the worker may stay silent with work in hand. Not how long a
+// request may take: they wait for each other.
 const TIMEOUT_MS = 120000;
 
 // How long the worker stays once it has nothing to do.
@@ -59,17 +60,26 @@ const postText = async function(worker, key, text) {
 // whatever it had in hand; the next request starts a new one.
 
 let engine = null;
-const requests = new Map(); // request key -> { parts, resolve, reject, timer }
+const requests = new Map(); // request key -> { parts, resolve, reject }
 let requestCount = 0;
 let idleTimer;
+let silenceTimer;
+
+const watchSilence = function() {
+    clearTimeout(silenceTimer);
+    if ( requests.size === 0 ) { return; }
+    silenceTimer = setTimeout(( ) => {
+        stopEngine(new Error(`${WORKER_URL}: no answer after ${TIMEOUT_MS / 1000} s`));
+    }, TIMEOUT_MS);
+};
 
 const stopEngine = function(reason) {
     if ( engine === null ) { return; }
     engine.terminate();
     engine = null;
     clearTimeout(idleTimer);
+    clearTimeout(silenceTimer);
     for ( const request of requests.values() ) {
-        clearTimeout(request.timer);
         request.reject(reason);
     }
     requests.clear();
@@ -83,10 +93,11 @@ const startEngine = function() {
         if ( request === undefined ) { return; }
         if ( what === 'compiledSlice' ) {
             request.parts.push(ev.data.text);
+            watchSilence();
             return;
         }
         requests.delete(key);
-        clearTimeout(request.timer);
+        watchSilence();
         if ( what === 'compiled' ) {
             request.resolve({ compiled: request.parts.join(''), messages: ev.data.messages });
         } else if ( what === 'stored' ) {
@@ -114,11 +125,9 @@ const newRequest = function(kind) {
     requestCount += 1;
     const key = `${kind}-${requestCount}`;
     const answered = new Promise((resolve, reject) => {
-        const timer = setTimeout(( ) => {
-            stopEngine(new Error(`${WORKER_URL}: no answer after ${TIMEOUT_MS / 1000} s`));
-        }, TIMEOUT_MS);
-        requests.set(key, { parts: [], resolve, reject, timer });
+        requests.set(key, { parts: [], resolve, reject });
     });
+    if ( requests.size === 1 ) { watchSilence(); }
     // A failure while the request is still being sent is reported to
     // whoever awaits it.
     answered.catch(( ) => {});

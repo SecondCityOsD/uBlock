@@ -644,10 +644,8 @@ onBroadcast(msg => {
     // [uBlock-UXP] A load under way swaps in engines built from the user
     // filters it read, maybe before these were saved: added to the engines
     // in use, they would go with them. The lists load again once it's done.
-    const loading = this.filterListsLoading();
-    if ( loading !== undefined ) {
-        const reload = ( ) => this.loadFilterLists();
-        loading.then(reload, reload);
+    if ( this.filterListsLoading() !== undefined ) {
+        this.loadFilterLists();
         broadcast({ what: 'userFiltersUpdated' });
         return;
     }
@@ -911,6 +909,8 @@ onBroadcast(msg => {
 {
     const loadedListKeys = [];
     let loadingPromise;
+    // [uBlock-UXP] The load to come after the one under way, if asked for.
+    let nextLoadPromise;
     let t0 = 0;
     // [uBlock-UXP] Whether this load holds network requests (onFilterListsReady()).
     let suspended = false;
@@ -956,8 +956,6 @@ onBroadcast(msg => {
 
         µb.selfieManager.destroy();
         µb.compiledFormatChanged = false;
-
-        loadingPromise = undefined;
     };
 
     // [uBlock-UXP] UXP has no extension process: building the engines here
@@ -1091,8 +1089,22 @@ onBroadcast(msg => {
         return Promise.all(toLoad);
     };
 
+    // [uBlock-UXP] Upstream gives whoever asks for a load during another the
+    // one under way, which has read the lists to load and the user's filters
+    // already: the changes since were left out, until some later load. On
+    // Firefox, loading blocks uBO's pages, and few ask meanwhile; on UXP it
+    // takes seconds in a worker. They are given one more load.
     µb.loadFilterLists = function() {
-        if ( loadingPromise instanceof Promise ) { return loadingPromise; }
+        if ( loadingPromise !== undefined ) {
+            if ( nextLoadPromise === undefined ) {
+                const next = ( ) => {
+                    nextLoadPromise = undefined;
+                    return this.loadFilterLists();
+                };
+                nextLoadPromise = loadingPromise.then(next, next);
+            }
+            return nextLoadPromise;
+        }
         ubolog('loadFilterLists() Start');
         t0 = Date.now();
         loadedListKeys.length = 0;
@@ -1106,6 +1118,17 @@ onBroadcast(msg => {
             // and so does whoever awaits loadFilterLists() (start.js before
             // readyToFilter).
             return onDone();
+        }).then(( ) => {
+            loadingPromise = undefined;
+        }, reason => {
+            // A load which failed holds back neither the next one nor the
+            // network requests.
+            loadingPromise = undefined;
+            if ( suspended ) {
+                suspended = false;
+                vAPI.net.unsuspend();
+            }
+            throw reason;
         });
         return loadingPromise;
     };

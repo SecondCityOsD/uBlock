@@ -474,7 +474,10 @@ class HNTrieContainer {
             }
             this.buf32.set(selfie.buf32);
         } else {
-            this.buf32 = selfie.buf32;
+            // [uBlock-UXP] The whole of its buffer: from the engine's
+            // worker, buf32 is a view which ends where the data does, and
+            // what was added later fell past its end.
+            this.buf32 = new Uint32Array(selfie.buf32.buffer);
             this.buf = new Uint8Array(this.buf32.buffer);
         }
         // https://github.com/uBlockOrigin/uBlock-issues/issues/2925
