@@ -262,11 +262,11 @@ const Context = class {
 // their context unloads.
 
 const EventManager = class {
-    constructor(name, { onFirstListener, onLastListener } = {}) {
+    constructor(name, { onListener, onLastListener } = {}) {
         this.name = name;
         this.contexts = new Map();
         this.count = 0;
-        this.onFirstListener = onFirstListener;
+        this.onListener = onListener;
         this.onLastListener = onLastListener;
     }
 
@@ -288,8 +288,8 @@ const EventManager = class {
         if ( listeners.has(fn) ) { return; }
         listeners.set(fn, extra);
         this.count += 1;
-        if ( this.count === 1 && this.onFirstListener ) {
-            this.onFirstListener();
+        if ( this.onListener ) {
+            this.onListener(extra);
         }
     }
 

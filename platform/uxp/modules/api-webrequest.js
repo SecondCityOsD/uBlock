@@ -211,6 +211,8 @@ const responseDetailsOf = function(channel) {
     return out;
 };
 
+const WEB_URLS = [ 'http://example.com/', 'https://example.com/' ].map(url => new URL(url));
+
 const compileSpec = function(args) {
     const filter = args[0] !== null && typeof args[0] === 'object' ? args[0] : {};
     const extraInfo = Array.isArray(args[1]) ? args[1] : [];
@@ -220,6 +222,7 @@ const compileSpec = function(args) {
         blocking: extraInfo.includes('blocking'),
         requestHeaders: extraInfo.includes('requestHeaders'),
         responseHeaders: extraInfo.includes('responseHeaders'),
+        coversWeb: urls === null || WEB_URLS.some(url => urls.matchesURL(url)),
         matches(details, url) {
             if ( types !== null && types.has(details.type) === false ) { return false; }
             if ( urls !== null && urls.matchesURL(url) === false ) { return false; }
@@ -572,7 +575,7 @@ const WebRequestService = class {
         this.events = {};
         for ( const name of EVENT_NAMES ) {
             this.events[name] = new EventManager(`webRequest.${name}`, name === 'onBeforeRequest'
-                ? { onFirstListener: ( ) => { dispatch(( ) => { this.endPriming(); }); } }
+                ? { onListener: args => { this.onRequestListener(args); } }
                 : {}
             );
         }
@@ -602,6 +605,15 @@ const WebRequestService = class {
         this.priming = true;
         clearTimeout(this.primingTimer);
         this.primingTimer = setTimeout(( ) => { this.endPriming(); }, PRIMING_TIMEOUT_MS);
+    }
+
+    // The requests held since the browser started go to uBO's listener for
+    // web requests, not to the one which guards its own files: that one
+    // comes first, and uBO's engine several script loads later.
+    onRequestListener(args) {
+        if ( this.priming === false ) { return; }
+        if ( this.specOf(args).coversWeb === false ) { return; }
+        dispatch(( ) => { this.endPriming(); });
     }
 
     endPriming() {
