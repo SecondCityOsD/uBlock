@@ -415,6 +415,7 @@ body.needSave #revertRules {
     text-align: right;
     white-space: normal;
     width: calc(100% - var(--popup-rule-cell-width));
+    overflow-wrap: break-word; /* [uBlock-UXP] UXP has no `break-word` below */
     word-break: break-word;
     }
 #firewall > div[data-des="*"] > span:first-of-type {

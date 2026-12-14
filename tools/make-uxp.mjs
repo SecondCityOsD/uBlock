@@ -585,6 +585,10 @@ const main = async ( ) => {
     fs.mkdirSync(BUILD, { recursive: true });
 
     const assets = await bundleAssets(BUILD, upstream, version, options);
+    // Without them, a new install blocks nothing until its first update.
+    if ( options.debug === false && options.noAssets === false && assets.missing.length !== 0 ) {
+        throw new Error(`filter lists not bundled: ${assets.missing.join(', ')}`);
+    }
     assembleUpstream(BUILD, upstream);
     const changed = changedFiles(BUILD);
     const compat = rewriteForUXP(BUILD);

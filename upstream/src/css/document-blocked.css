@@ -73,6 +73,7 @@ a {
     }
 #theURL > p > span:first-of-type {
     display: block;
+    max-height: 4.2em; /* [uBlock-UXP] UXP has no `lh` */
     max-height: 3lh;
     overflow-y: auto;
     }
@@ -146,6 +147,7 @@ details > *:not(summary) {
 
 #urlskip a {
     display: block;
+    max-height: 4.2em; /* [uBlock-UXP] UXP has no `lh` */
     max-height: 3lh;
     overflow-y: auto;
     word-break: break-all;

@@ -433,6 +433,8 @@ const PaleMoonButton = class {
         }`;
         // Open Customize Toolbar dialogs, which have the sheet.
         this.dialogs = new Set();
+        // While the windows open at the first run get the button.
+        this.isFirstRun = false;
     }
 
     start() {
@@ -524,7 +526,12 @@ const PaleMoonButton = class {
         } catch {
         }
         const navbar = doc.getElementById('nav-bar');
-        if ( placed || navbar === null || typeof navbar.insertItem !== 'function' ) { return; }
+        if ( placed && this.isFirstRun === false ) { return; }
+        if ( navbar === null || typeof navbar.insertItem !== 'function' ) { return; }
+        if ( this.isFirstRun === false ) {
+            this.isFirstRun = true;
+            dispatch(( ) => { this.isFirstRun = false; });
+        }
         navbar.insertItem(this.id, null);
         navbar.setAttribute('currentset', navbar.currentSet);
         doc.persist(navbar.id, 'currentset');
