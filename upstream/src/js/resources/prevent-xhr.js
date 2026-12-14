@@ -323,6 +323,7 @@ function trustedPreventXhr(...args) {
 }
 registerScriptlet(trustedPreventXhr, {
     name: 'trusted-prevent-xhr.js',
+    requiresTrust: true, // [uBlock-UXP] Missing in uBO.
     dependencies: [
         preventXhrFn,
     ],

@@ -829,7 +829,11 @@ const WebRequestService = class {
                 (phase === 'onBeforeRequest' || phase === 'onHeadersReceived')
             ) {
                 try {
-                    channel.redirectTo(Services.io.newURI(result.redirectUrl, null, null));
+                    const uri = Services.io.newURI(result.redirectUrl, null, null);
+                    if ( this.extension.isOwnURL(uri.spec) ) {
+                        this.extension.ownRedirects.add(uri.spec);
+                    }
+                    channel.redirectTo(uri);
                     return true;
                 } catch (ex) {
                     Cu.reportError(ex);

@@ -421,17 +421,35 @@ const ExtensionProtocol = class {
         return this.original.newURI(spec, charset, baseURI);
     }
 
+    // Without a load info, so nothing to tell a redirect by: Gecko tries
+    // this one again for what newChannel2() refused. Never for our files.
     newChannel(uri) {
-        return this.newChannel2(uri, null);
+        if ( uri.host !== this.extension.uuid ) {
+            return this.original.newChannel(uri);
+        }
+        Components.returnCode = Cr.NS_ERROR_NOT_AVAILABLE;
+        return null;
     }
 
     newChannel2(uri, loadInfo) {
         if ( uri.host !== this.extension.uuid ) {
             return this.original.newChannel2(uri, loadInfo);
         }
+        if ( this.isForeignRedirect(uri, loadInfo) ) {
+            Components.returnCode = Cr.NS_ERROR_NOT_AVAILABLE;
+            return null;
+        }
+        const { rootURI } = this.extension;
         const filePath = uri.QueryInterface(Ci.nsIURL).filePath;
+        // "./path", as UXP's handler resolves it: what looks like a scheme
+        // in the path ("/data:...", "/file:///...") is no URL of its own.
+        const fileURI = Services.io.newURI(`.${filePath}`, null, rootURI);
+        if ( fileURI.spec.startsWith(rootURI.spec) === false ) {
+            Components.returnCode = Cr.NS_ERROR_FILE_NOT_FOUND;
+            return null;
+        }
         const source = NetUtil.newChannel({
-            uri: Services.io.newURI(filePath.slice(1), null, this.extension.rootURI),
+            uri: fileURI,
             loadUsingSystemPrincipal: true,
         });
         const match = /\.([a-z0-9]+)$/i.exec(filePath);
@@ -462,6 +480,16 @@ const ExtensionProtocol = class {
             result.contentCharset = 'UTF-8';
         }
         return result;
+    }
+
+    // Gecko asks content policies about a load once, not about where a
+    // server redirects it: our files would be open to any site, uBO's own
+    // pages included, in a frame (WebAccessiblePolicy turns away direct
+    // loads).
+    // A load checked already is a redirect: to be one which uBO asked for.
+    isForeignRedirect(uri, loadInfo) {
+        if ( loadInfo === null || loadInfo.initialSecurityCheckDone !== true ) { return false; }
+        return this.extension.ownRedirects.delete(uri.spec) === false;
     }
 
     // __MSG_name__ in style sheets, as Firefox localizes them.
@@ -718,6 +746,9 @@ var Extension = class {
         this.apiModules = [];
         this.tabTracker = null;
         this.webRequest = null;
+        // Where uBO redirects requests to among its own files, until they
+        // are: see ExtensionProtocol.isForeignRedirect().
+        this.ownRedirects = new Set();
         this.messaging = null;
         this.shutdownStarted = false;
         this.consoleListener = {
