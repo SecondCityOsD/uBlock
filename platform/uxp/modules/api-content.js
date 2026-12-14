@@ -724,14 +724,16 @@ const ContentContext = class extends Context {
 // and the empty box shows until the answer comes: 0.4-0.8 s on a busy page,
 // where each message may wait for a slice of the HTML parser.
 //
-// The rule which hides them is an agent sheet parsed once (agentSheetOf()),
-// in every document of a content script from its start while the extension
-// listens: added then, it restyles a document which has nothing yet, and
+// The rule which hides them is a sheet in every document of a content script
+// from its start while the extension listens: added then, it restyles a
+// document which has nothing yet. At the user level, as uBO's own filters:
 // documents keep the same list of agent sheets, which the engine needs to
-// share them. An element is hidden by an attribute of a random name, as
-// uBO's collapser does; shown again if it then loads something which isn't
-// to be hidden. Attributes are set in a microtask: not while Gecko is in
-// the middle of starting a load, and before anything paints.
+// share them (agentSheetOf()). An element is hidden by an attribute of a
+// random name, as uBO's collapser does, but each document's own: one for the
+// session told sites that they have the same visitor. It is shown again if
+// it then loads something which isn't to be hidden. Attributes are set in a
+// microtask: not while Gecko is in the middle of starting a load, and before
+// anything paints.
 //
 // An image takes a load of the same URL already under way in its document,
 // and then Gecko asks no policy about it: the HTML parser loads images
@@ -749,16 +751,18 @@ const ContentContext = class extends Context {
 // channel): a document's answers are kept by URL. A listener's Promise
 // cannot be waited for.
 
+// Answers kept per document: a page which keeps loading new images (a
+// counter, an endless list) would have them grow with no end.
+const ELEMENT_ANSWERS_MAX = 500;
+
 const ElementLoads = class {
     constructor(extension, scripts) {
         this.extension = extension;
         this.scripts = scripts;
         this.onElementLoad = new EventManager('uxp.onElementLoad');
-        const uuid = Cc['@mozilla.org/uuid-generator;1']
-            .getService(Ci.nsIUUIDGenerator)
-            .generateUUID().toString();
-        this.attribute = `u${uuid.replace(/[^0-9a-f]/g, '').slice(0, 12)}`;
-        this.sheet = null;
+        this.uuids = Cc['@mozilla.org/uuid-generator;1'].getService(Ci.nsIUUIDGenerator);
+        // document -> the attribute which hides its elements
+        this.attributes = new WeakMap();
         // element -> { url, collapse }: the last load it was asked about
         this.elements = new WeakMap();
         // document -> { answers, hidden, scanning, observer } (see stateOf())
@@ -774,6 +778,10 @@ const ElementLoads = class {
             [ p.TYPE_SUBDOCUMENT, new Set([ 'iframe' ]) ],
         ]);
         this.imageTypes = new Set([ p.TYPE_IMAGE, p.TYPE_IMAGESET ]);
+        this.tags = new Set();
+        for ( const tags of this.tagsByType.values() ) {
+            for ( const tag of tags ) { this.tags.add(tag); }
+        }
     }
 
     // The content policy asks for each load.
@@ -784,18 +792,18 @@ const ElementLoads = class {
     // A new document of a content script.
     prepare(context) {
         if ( this.onElementLoad.hasListeners === false ) { return; }
-        if ( this.sheet === null ) {
-            const selectors = new Set();
-            for ( const tags of this.tagsByType.values() ) {
-                for ( const tag of tags ) { selectors.add(`${tag}[${this.attribute}]`); }
-            }
-            this.sheet = agentSheetOf(`${Array.from(selectors).join(',')}\n{display:none!important;}`);
-        }
-        context.addSheet(this.sheet);
+        const uuid = this.uuids.generateUUID().toString();
+        const attribute = `u${uuid.replace(/[^0-9a-f]/g, '').slice(0, 12)}`;
+        const selectors = Array.from(this.tags, tag => `${tag}[${attribute}]`);
+        context.addSheet({
+            uri: `data:text/css,${selectors.join(',')}{display:none!important}`,
+            type: USER_SHEET,
+        });
+        this.attributes.set(context.document, attribute);
     }
 
     onLoad(policyType, location, requestOrigin, node, requestPrincipal) {
-        if ( this.sheet === null || node === null ) { return; }
+        if ( node === null ) { return; }
         if ( location.schemeIs('http') === false && location.schemeIs('https') === false ) { return; }
         if ( node.nodeType === 1 ) {
             this.onElement(policyType, location, requestOrigin, node, requestPrincipal);
@@ -841,7 +849,7 @@ const ElementLoads = class {
         if ( win === null ) { return false; }
         const context = this.scripts.existingContext(win);
         if ( context === null ) { return doc.documentElement === null; }
-        return context.document === doc && context.hasSheet(this.sheet);
+        return context.document === doc && this.attributes.has(doc);
     }
 
     stateOf(doc) {
@@ -875,7 +883,9 @@ const ElementLoads = class {
         );
         if ( details.tabId === -1 ) { return; }
         const collapse = this.ask(details);
-        this.stateOf(doc).answers.set(key, collapse);
+        const { answers } = this.stateOf(doc);
+        if ( answers.size >= ELEMENT_ANSWERS_MAX ) { answers.clear(); }
+        answers.set(key, collapse);
         return collapse;
     }
 
@@ -934,7 +944,8 @@ const ElementLoads = class {
         };
         const observer = new doc.defaultView.MutationObserver(( ) => { look(seen); });
         observer.observe(doc, { childList: true, subtree: true });
-        const done = ( ) => {
+        const done = ev => {
+            if ( ev.isTrusted === false ) { return; }
             Services.els.removeSystemEventListener(doc, 'DOMContentLoaded', done, false);
             observer.disconnect();
             look(0);
@@ -943,10 +954,12 @@ const ElementLoads = class {
     }
 
     mark(element, collapse) {
+        const attribute = this.attributes.get(element.ownerDocument);
+        if ( attribute === undefined ) { return; }
         if ( collapse ) {
-            element.setAttribute(this.attribute, '');
+            element.setAttribute(attribute, '');
         } else {
-            element.removeAttribute(this.attribute);
+            element.removeAttribute(attribute);
         }
     }
 };
@@ -1116,10 +1129,13 @@ const ScriptStops = class {
         // cost.
         const observer = new win.MutationObserver(parsed);
         observer.observe(win.document, { childList: true, subtree: true });
-        win.addEventListener('DOMContentLoaded', ( ) => {
+        const done = ev => {
+            if ( ev.isTrusted === false ) { return; }
+            win.removeEventListener('DOMContentLoaded', done, true);
             parsed();
             observer.disconnect();
-        }, { capture: true, once: true });
+        };
+        win.addEventListener('DOMContentLoaded', done, true);
     }
 
     stop() {
