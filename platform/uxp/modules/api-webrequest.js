@@ -1164,6 +1164,13 @@ const WebRequestService = class {
         return request !== undefined && request.channel !== null ? request.channel : null;
     }
 
+    // A request's headers as they were sent, while it is known (until its
+    // response starts): see browser.uxp.requestHeaders().
+    requestHeadersOf(requestId) {
+        const channel = this.channelOf(requestId);
+        return channel !== null ? headersOf(channel, 'visitRequestHeaders') : null;
+    }
+
     // A web page loading one of the extension's web-accessible resources,
     // seen by Extension.jsm's content policy: onBeforeRequest only, its
     // blocking listeners answered on the spot -- as Firefox 52 did for any

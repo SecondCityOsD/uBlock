@@ -1692,6 +1692,13 @@ const createContentAPIs = function(extension) {
             onSheetsNotShared: scripts.sharedSheets.onNotShared,
             registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),
             unregisterSheet: apiSync((context, name) => { scripts.sharedSheets.unregister(name); }),
+            // A request's headers, asked for when needed: uBO's header
+            // filters (requestheader=) read them from onHeadersReceived,
+            // instead of keeping every request's from onSendHeaders.
+            requestHeaders: apiSync((context, requestId) => {
+                const { webRequest } = extension;
+                return webRequest !== null ? webRequest.requestHeadersOf(requestId) : null;
+            }),
             stopScripts: apiSync((context, requestId, filters) => {
                 const { webRequest } = extension;
                 const channel = webRequest !== null ? webRequest.channelOf(requestId) : null;

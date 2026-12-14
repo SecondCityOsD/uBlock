@@ -1305,9 +1305,16 @@ onResponseStarted.start = function() {
 
 /******************************************************************************/
 
+// [uBlock-UXP] Our layer reads a request's headers when uBO's header filters
+// need them (browser.uxp.requestHeaders()): no listeners to keep every
+// request's. They are called on the page's own thread on UXP: 376 of the
+// 1,010 calls into uBO for one load of a page of 215 requests.
+const requestHeadersOf = self.browser?.uxp?.requestHeaders;
+
 const requestHeadersManager = {
     requests: new Map(),
     start() {
+        if ( requestHeadersOf ) { return; } // [uBlock-UXP]
         const extraInfoSpec = [ 'requestHeaders' ];
         if ( isGecko !== true ) {
             extraInfoSpec.push('extraHeaders');
@@ -1334,6 +1341,10 @@ const requestHeadersManager = {
         });
     },
     lookup(details) {
+        // [uBlock-UXP] Read when a header filter asks (see $httpHeaders).
+        if ( requestHeadersOf ) {
+            return ( ) => requestHeadersOf(details.requestId) || [];
+        }
         return this.requests.get(details.requestId) || [];
     }
 };

@@ -317,6 +317,12 @@ const $httpHeaders = {
     lookup(name) {
         let value = this.parsed.get(name);
         if ( value === undefined ) {
+            // [uBlock-UXP] A list may be given as a function which returns
+            // it (see requestHeadersManager in traffic.js): called once a
+            // filter needs a header, not for every request.
+            if ( this.headers.some(a => typeof a === 'function') ) {
+                this.headers = this.headers.flatMap(a => typeof a === 'function' ? a() : a);
+            }
             const headers = this.headers;
             const i = headers.findIndex(a => name === a.name.toLowerCase());
             value = i !== -1 ? headers[i].value : null;
