@@ -309,8 +309,9 @@ class PSelectorShadowTask extends PSelectorTask {
                 }
             }
         }
+        // [uBlock-UXP] UXP has no openOrClosedShadowRoot: the open ones.
         PSelectorShadowTask.openOrClosedShadowRoot = node =>
-            node.openOrClosedShadowRoot || null;
+            node.openOrClosedShadowRoot || node.shadowRoot || null;
         return PSelectorShadowTask.openOrClosedShadowRoot;
     }
 }

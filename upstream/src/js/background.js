@@ -185,8 +185,10 @@ const µBlock = {  // jshint ignore:line
 
     // Read-only
     systemSettings: {
-        compiledMagic: 72,  // Increase when compiled format changes
-        selfieMagic: 72,    // Increase when selfie format changes
+        // [uBlock-UXP] uBO's number, and after the point ours: for what only
+        // this version compiles in another way.
+        compiledMagic: 72.1,    // Increase when compiled format changes
+        selfieMagic: 72.1,      // Increase when selfie format changes
     },
 
     // https://github.com/uBlockOrigin/uBlock-issues/issues/759#issuecomment-546654501

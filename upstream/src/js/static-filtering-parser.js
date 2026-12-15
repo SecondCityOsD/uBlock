@@ -22,6 +22,7 @@
 import * as cssTree from '../lib/csstree/css-tree.js';
 import { ArglistParser } from './arglist-parser.js';
 import { JSONPath } from './jsonpath.js';
+import punycode from '../lib/punycode.js';
 
 /*******************************************************************************
  * 
@@ -2928,8 +2929,12 @@ export class AstFilterParser {
             return '';
         }
         if ( hn === '_' || hn === '' ) { return ''; }
+        // [uBlock-UXP] UXP gives the hostname as the address bar shows it,
+        // `bücher.example`, not `xn--bcher-kva.example`: no request, no page
+        // is ever of such a hostname.
+        hn = punycode.toASCII(hn);
         if ( hasWildcard ) {
-            hn = this.punycoder.hostname.replace(/__asterisk__/g, '*');
+            hn = hn.replace(/__asterisk__/g, '*');
         }
         if (
             (modeBits & DOMAIN_CAN_USE_WILDCARD) === 0 && (

@@ -188,7 +188,9 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
         const hostname = hostnameFromURI(url);
         const domain = domainFromHostname(hostname);
         const map = this.scriptletDB.retrieveOne(hostname, domain);
-        makeScriptlets.reset();
+        // [uBlock-UXP] reset() keeps the functions of all scriptlets used so
+        // far, and the code of each site came with them.
+        makeScriptlets.resetFramework();
         for ( const [ rawargs, details ] of map ) {
             details.args = JSON.parse(rawargs);
             details.trustedSource = true;
