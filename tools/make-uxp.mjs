@@ -36,7 +36,7 @@
 // A release build also writes dist/update.rdf, the update manifest that
 // offers it: committed at the repository's root, it is what installs check
 // (em:updateURL), the XPI being the asset of the GitHub release tagged with
-// its em:version.
+// its em:version. A beta's build writes none (see UXP_BETA).
 //
 // Usage: node tools/make-uxp.mjs [--debug] [--no-assets] [--refresh-assets]
 //            [--pristine]
@@ -63,6 +63,13 @@ import zlib from 'node:zlib';
 // version: uBO treats any version not matching \d+.\d+.\d+ exactly as a dev
 // build (vapi-common.js), which changes its behavior.
 const UXP_REVISION = 0;
+
+// A beta of that version, 0 for none: em:version then ends in b<UXP_BETA>
+// (1.77.4.1b1), which the browser ranks after 1.77.4 and before 1.77.4.1.
+// A beta is published as a GitHub pre-release only: its build writes no
+// update manifest, so that no install is offered it, and it keeps
+// em:updateURL, so that its testers are offered the next release above it.
+const UXP_BETA = 0;
 
 // Not legacy uBO's `ublock0`: both may be registered at once. bootstrap.js
 // loads the runtime from it.
@@ -579,7 +586,8 @@ const main = async ( ) => {
 
     const upstream = options.pristine ? pristineUpstream() : UPSTREAM;
     const version = fs.readFileSync(path.join(upstream, 'dist', 'version'), 'utf8').trim();
-    const emVersion = UXP_REVISION === 0 ? version : `${version}.${UXP_REVISION}`;
+    const released = UXP_REVISION === 0 ? version : `${version}.${UXP_REVISION}`;
+    const emVersion = UXP_BETA === 0 ? released : `${released}b${UXP_BETA}`;
 
     fs.rmSync(BUILD, { recursive: true, force: true });
     fs.mkdirSync(BUILD, { recursive: true });
@@ -630,8 +638,14 @@ const main = async ( ) => {
     }
     if ( options.debug === false ) {
         const updateRdf = path.join(DIST, 'update.rdf');
-        writeUpdateRdf(updateRdf, manifest.browser_specific_settings.gecko.id, emVersion, xpiPath);
-        console.log(`  update manifest: ${path.relative(ROOT, updateRdf)}, for ${UPDATE_URL}`);
+        if ( UXP_BETA !== 0 ) {
+            // Nor an earlier release's, which could pass for the beta's.
+            fs.rmSync(updateRdf, { force: true });
+            console.log('  update manifest: none (a beta, published as a pre-release only)');
+        } else {
+            writeUpdateRdf(updateRdf, manifest.browser_specific_settings.gecko.id, emVersion, xpiPath);
+            console.log(`  update manifest: ${path.relative(ROOT, updateRdf)}, for ${UPDATE_URL}`);
+        }
     }
 };
 
