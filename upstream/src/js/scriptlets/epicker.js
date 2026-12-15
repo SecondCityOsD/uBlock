@@ -29,11 +29,7 @@ if ( vAPI === null ) { return; }
 if ( vAPI.pickerFrame ) { return; }
 vAPI.pickerFrame = true;
 
-// [uBlock-UXP] Starts with a letter: it names an attribute of the picker's
-// frame, and UXP's DOM throws InvalidCharacterError for an attribute name
-// starting with a digit, as a UUID's hex digits often do -- then the picker
-// never showed (newer engines accept such names).
-const pickerUniqueId = `u${self.crypto.randomUUID().replaceAll('-', '').slice(17)}`;
+const pickerUniqueId = `z${self.crypto.randomUUID().replaceAll('-', '').slice(16)}`;
 
 const reCosmeticAnchor = /^#(\$|\?|\$\?)?#/;
 
@@ -1273,13 +1269,13 @@ const pickerCSSStyle = [
 
 
 const pickerCSS = `
-[${CSS.escape(pickerUniqueId)}] {
+[${pickerUniqueId}] {
     ${pickerCSSStyle}
 }
-[${CSS.escape(pickerUniqueId)}][loaded] {
+[${pickerUniqueId}][loaded] {
     visibility: visible !important;
 }
-[${CSS.escape(pickerUniqueId)}][clicked] {
+[${pickerUniqueId}][clicked] {
     cursor: crosshair !important;
     pointer-events: none !important;
 }
