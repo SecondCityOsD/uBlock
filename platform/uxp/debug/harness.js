@@ -1129,12 +1129,18 @@ const COSMETIC_HOST = 'uxp-cosmetic.test';
 // Sites of frames in the test site's pages, and a trusted one's.
 const FRAMED_HOST = 'uxp-framed.test';
 const TRUSTED_HOST = 'uxp-trusted.test';
+// A site with a :style() filter which shows an element a generic filter hides.
+const STYLED_HOST = 'uxp-styled.test';
 
 const COSMETIC_FILTERS = [
     `${COSMETIC_HOST}##.uxp-ad`,
     '##.uxp-generic-ad',
     // Highly generic: neither a class nor an id.
     '##[data-uxp-high-generic-ad]',
+    // Names neither the class nor the id by which the generic one hides it.
+    `${STYLED_HOST}##div[data-uxp-styled]:style(display: block !important)`,
+    // Hides: the test site keeps the shared sheets.
+    `${COSMETIC_HOST}##.uxp-styled-hidden:style(display: none !important; top: 0 !important)`,
     `${COSMETIC_HOST}##.uxp-proc:has-text(sponsored)`,
     `${COSMETIC_HOST}##+js(set-constant, uxpScriptletValue, true)`,
     `${COSMETIC_HOST}##+js(set, uxpPlayer.adPlacements, undefined)`,
@@ -1235,6 +1241,10 @@ ${ad}
         return html('uxp-cosmetic-frame', `<div id="ok" class="uxp-ok">ok</div>${ad}`);
     case '/cosmetic-csp-frame.html':
         return html('uxp-cosmetic-csp-frame', '<div id="ok" class="uxp-ok">ok</div>', 'uxp');
+    case '/styled.html':
+        return html('uxp-styled', `<div id="styled" class="uxp-generic-ad" data-uxp-styled>shown</div>
+<div id="generic" class="uxp-generic-ad">ad</div>
+<div id="highGeneric" data-uxp-high-generic-ad>ad</div>`);
     case '/uxp-player':
         return { type: 'application/json', body: '{"uxpAdPlacements":[1],"ok":1}' };
     // A frame of the test site, and one of another site; a trusted site's
@@ -1348,6 +1358,36 @@ const checkSheetsNotShared = async function(ext, port) {
     return out;
 };
 
+// A site with a :style() filter which shows what a generic filter hides: its
+// pages get the generic filters as uBO gives them without shared sheets, at
+// the user level as that filter, where it wins (see uxp-shared-generics.js).
+const STYLE_SHOWS_EXPECTED = {
+    styled: 'shown',
+    generic: 'hidden',
+    genericBy: 'own sheet',
+    highGeneric: 'hidden',
+    highGenericBy: 'own sheet',
+};
+
+const checkStyleShows = async function(port) {
+    const page = await openTab(`http://${STYLED_HOST}:${port}/styled.html`);
+    const stateOf = ( ) => ({
+        styled: displayOf(page.doc, 'styled'),
+        generic: displayOf(page.doc, 'generic'),
+        genericBy: hidingSheetOf(page.doc, 'generic'),
+        highGeneric: displayOf(page.doc, 'highGeneric'),
+        highGenericBy: hidingSheetOf(page.doc, 'highGeneric'),
+    });
+    const expected = JSON.stringify(STYLE_SHOWS_EXPECTED);
+    try {
+        await waitFor(( ) => JSON.stringify(stateOf()) === expected, 15000, 'the :style() filter');
+    } catch {
+    }
+    const out = stateOf();
+    page.close();
+    return out;
+};
+
 // As SCRIPTLET_RECORDER records it, with the scriptlets at work.
 const SCRIPTLETS_EXPECTED = {
     scriptlet: 'true',
@@ -1416,12 +1456,13 @@ const agentRulesOf = function(doc) {
     }
 };
 
+const displayOf = function(doc, id) {
+    const el = doc && doc.getElementById(id);
+    if ( !el ) { return 'missing'; }
+    return doc.defaultView.getComputedStyle(el).display === 'none' ? 'hidden' : 'shown';
+};
+
 const cosmeticState = function(doc) {
-    const display = (d, id) => {
-        const el = d && d.getElementById(id);
-        if ( !el ) { return 'missing'; }
-        return d.defaultView.getComputedStyle(el).display === 'none' ? 'hidden' : 'shown';
-    };
     const scriptlets = d => {
         const results = d && d.documentElement ? d.documentElement.dataset : {};
         return Object.fromEntries(Object.keys(SCRIPTLETS_EXPECTED).map(key =>
@@ -1435,26 +1476,26 @@ const cosmeticState = function(doc) {
     const frame = frameDoc('frame');
     return {
         page: {
-            ok: display(doc, 'ok'),
-            specific: display(doc, 'specific'),
-            generic: display(doc, 'generic'),
+            ok: displayOf(doc, 'ok'),
+            specific: displayOf(doc, 'specific'),
+            generic: displayOf(doc, 'generic'),
             genericBy: hidingSheetOf(doc, 'generic'),
-            highGeneric: display(doc, 'highGeneric'),
+            highGeneric: displayOf(doc, 'highGeneric'),
             highGenericBy: hidingSheetOf(doc, 'highGeneric'),
             agentRules: agentRulesOf(doc),
-            procedural: display(doc, 'procedural'),
-            proceduralOther: display(doc, 'procOk'),
+            procedural: displayOf(doc, 'procedural'),
+            proceduralOther: displayOf(doc, 'procOk'),
             ...scriptlets(doc),
             click: doc.documentElement.dataset.click || 'missing',
         },
         frame: {
-            ok: display(frame, 'ok'),
-            specific: display(frame, 'specific'),
+            ok: displayOf(frame, 'ok'),
+            specific: displayOf(frame, 'specific'),
             ...scriptlets(frame),
         },
         cspFrame: scriptlets(frameDoc('cspFrame')),
-        aboutBlankWritten: { specific: display(frameDoc('blankWritten'), 'specific') },
-        aboutBlankDOM: { specific: display(frameDoc('blankDOM'), 'specific') },
+        aboutBlankWritten: { specific: displayOf(frameDoc('blankWritten'), 'specific') },
+        aboutBlankDOM: { specific: displayOf(frameDoc('blankDOM'), 'specific') },
     };
 };
 
@@ -1667,6 +1708,7 @@ const runCosmetic = async function() {
         report.api = await checkContentAPIs(bgWindow, tabId, doc);
         page.close();
         report.scriptletLookup = await checkScriptletLookup(µb, server.port);
+        report.styleShows = await checkStyleShows(server.port);
         // Last: it lasts the session.
         report.sheetsNotShared = await checkSheetsNotShared(ext, server.port);
     } catch (ex) {
@@ -1686,6 +1728,7 @@ const runCosmetic = async function() {
         sheetsChecked: report.sheetsChecked === 'shared' ? 'PASS' : `FAIL: ${report.sheetsChecked}`,
         sheetsNotShared: report.sheetsNotShared &&
             verdicts(report.sheetsNotShared, SHEETS_NOT_SHARED_EXPECTED),
+        styleShows: report.styleShows && verdicts(report.styleShows, STYLE_SHOWS_EXPECTED),
         api: api && verdicts(api, API_EXPECTED),
         requestIdleCallback: report.requestIdleCallback,
         contentScripts: report.contentScripts,
@@ -4797,8 +4840,10 @@ const SCENARIO_FILTERS = {
     stalls: STOP_FILTERS,
 };
 const SCENARIO_USER_SETTINGS = {
-    // Its filters include a trusted scriptlet.
-    cosmetic: [ [ 'userFiltersTrusted', 'true' ] ],
+    // Its filters include a trusted scriptlet. No updater: on a new profile,
+    // it reloads the filter lists ~40 s in, in the middle of the checks or
+    // as the browser quits.
+    cosmetic: [ [ 'userFiltersTrusted', 'true' ], [ 'autoUpdate', 'false' ] ],
     filtering: FILTERING_USER_SETTINGS,
     // Its own update phase only: uBO's updater would overlap the others.
     stalls: [ [ 'autoUpdate', 'false' ] ],
@@ -4807,7 +4852,7 @@ const SCENARIO_USER_SETTINGS = {
 
 // Test pages served under a name of their own (network.dns.localDomains).
 const SCENARIO_HOSTS = {
-    cosmetic: `${COSMETIC_HOST},${FRAMED_HOST},${TRUSTED_HOST}`,
+    cosmetic: `${COSMETIC_HOST},${FRAMED_HOST},${TRUSTED_HOST},${STYLED_HOST}`,
     filtering: `${FILTERING_HOST},${SCRIPTS_HOST}`,
     guards: [
         GUARDS_HOST, GUARDS_OTHER_HOST, GUARDS_API_HOST, GUARDS_AD_HOST, GUARDS_SCRIPT_HOST,

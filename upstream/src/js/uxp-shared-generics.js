@@ -30,17 +30,22 @@
 // the id, class or tag of their last part, and only looks at those an element
 // has. So all pages get all of them, before anything of theirs shows, and
 // nothing looks at the pages. Apart:
-// - excepted: those which a filter list excepts on some sites, or which a
-//   :style() filter may show on some sites, and the highly generic ones
-//   (`[id^="div-gpt-ad"]`, which uBO gives each page with its specific
-//   filters: 500 selectors, ~0.2 MB a page, sheet and rules). A sheet of
-//   their own, shared by all pages but those of these sites, which get
-//   theirs with their specific filters, as before.
+// - excepted: those which a filter list excepts on some sites, and the
+//   highly generic ones (`[id^="div-gpt-ad"]`, which uBO gives each page
+//   with its specific filters: 500 selectors, ~0.2 MB a page, sheet and
+//   rules). A sheet of their own, shared by all pages but those of these
+//   sites, which get theirs with their specific filters, as before.
 // - searching: those whose last part UXP can't file: it would test them
 //   against every element (`#cmdTextDisplay ~ *`: against every sibling of
 //   every element). Looked up once a page has the key they need.
 // The agent level is the one with which UXP shares sheets (see SharedSheets in
-// api-content.js).
+// api-content.js). Its `!important` beats that of the user level, where uBO
+// puts a page's own filters: a :style() filter which shows what a generic
+// one hides (`display: block !important`) could no longer do it. Pages of a
+// site which has one get no shared sheets: uBO looks at them, as on Firefox
+// (isShowingProcedural(); 195 filters, 340 sites in the default lists).
+// Which generic filters such a filter counters can't be known ahead: they
+// need only hit the same element, whatever its selector names.
 //
 // The cosmetic filtering engine (cosmetic-filtering.js) keeps one of these,
 // as `shared`; its retrieveSpecificSelectors() gives pages the sheets, and
@@ -84,8 +89,9 @@ const reFiled = /^[a-z]|[.#]/i;
 // A class or an id which can't be one for UXP (`#-`) would void the rule it
 // shares with others.
 const reNamed = /^[.#](?:--|-?(?:[a-z_\\]|[^\x00-\x7f]))/i;
-const reShowingStyle = /\bdisplay\s*:\s*(?!none\b)/;
-const reSelectorTokens = /[.#][\w-]+/g;
+// The spaces go inside the look-ahead: outside, `display: none` would
+// match, the look-ahead then seeing ` none`.
+const reShowingStyle = /\bdisplay\s*:(?!\s*none\b)/;
 
 // A :style() filter which may show what a generic filter hides.
 export const isShowingProcedural = pfilter =>
@@ -182,20 +188,9 @@ export class SharedGenerics {
             exceptedEverywhere.add(s.slice(1));
         }
         const exceptedSomewhere = new Set();
-        const shown = new Set();
         for ( const s of engine.specificFilters.strings() ) {
-            if ( s.charCodeAt(0) === 0x2D /* - */ ) {
-                exceptedSomewhere.add(s.slice(1));
-                continue;
-            }
-            if ( s.charCodeAt(1) !== 0x7B /* { */ ) { continue; }
-            if ( s.includes('"style"') === false ) { continue; }
-            if ( s.includes('display') === false ) { continue; }
-            const pfilter = JSON.parse(s.slice(1));
-            if ( isShowingProcedural(pfilter) === false ) { continue; }
-            for ( const token of pfilter.raw.match(reSelectorTokens) || [] ) {
-                shown.add(token);
-            }
+            if ( s.charCodeAt(0) !== 0x2D /* - */ ) { continue; }
+            exceptedSomewhere.add(s.slice(1));
         }
 
         const simple = [], others = [];
@@ -213,7 +208,7 @@ export class SharedGenerics {
                     });
                     continue;
                 }
-                if ( exceptedSomewhere.has(selector) || shown.has(key) ) {
+                if ( exceptedSomewhere.has(selector) ) {
                     (isSimple ? simpleExcepted : othersExcepted).push(selector);
                 } else {
                     (isSimple ? simple : others).push(selector);
@@ -246,10 +241,11 @@ export class SharedGenerics {
             // are, the highly generic ones as uBO writes them. The comment
             // it ends with keeps it out of what DOMFilterer.explodeCSS()
             // reports, as the names are (see resolve() in contentscript.js).
-            sheetsFor: (exceptions, hasShowing) => {
+            sheetsFor: exceptions => {
                 if ( exceptedName === '' ) { return names; }
-                const own = hasShowing || exceptions.some(s => excepted.has(s));
-                if ( own === false ) { return [ ...names, exceptedName ]; }
+                if ( exceptions.some(s => excepted.has(s)) === false ) {
+                    return [ ...names, exceptedName ];
+                }
                 const set = new Set(exceptions);
                 const isKept = s => set.has(s) === false;
                 const css = [

@@ -913,12 +913,15 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
     }
 
     // [uBlock-UXP] The generic filters, as shared sheets. Not while the logger
-    // is open: it needs to know which ones a page has.
+    // is open: it needs to know which ones a page has. Nor where a :style()
+    // filter may show what one of them hides: the shared sheets' rules would
+    // win (see uxp-shared-generics.js).
     const shared =
         options.noGenericCosmeticFiltering !== true &&
         options.dontInject !== true &&
         request.tabId !== undefined &&
-        logger.enabled !== true
+        logger.enabled !== true &&
+        hasShowing === false
             ? this.shared.get()
             : undefined;
 
@@ -944,7 +947,7 @@ CosmeticFilteringEngine.prototype.retrieveSpecificSelectors = function(
     // disabled the survey (while the logger was open) no longer applies.
     if ( shared !== undefined ) {
         out.disableSurveyor = false;
-        out.sharedSheets = shared.sheetsFor(out.exceptionFilters, hasShowing);
+        out.sharedSheets = shared.sheetsFor(out.exceptionFilters);
         for ( const code of out.sharedSheets ) {
             details.code = code;
             vAPI.tabs.insertCSS(request.tabId, details);
