@@ -32,7 +32,11 @@
 //             'filtering' ... check what only Firefox gives uBO: HTML
 //                        filtering and replace=, CNAME uncloaking, redirect=
 //                        and web-accessible resources, csp=, permissions=,
-//                        header=, strict blocking, privacy settings
+//                        header=, requestheader=, strict blocking,
+//                        privacy settings
+//             'guards'   ... check what must never get past uBO, nor be
+//                        mixed up: its own files, requests while it starts,
+//                        popups, tabs moved to another window
 //             'uninstall' ... remove the add-on, check what it left behind
 //             'uninstall-disabled' ... the same, disabling it first
 //             'update'   ... check what this browser's update checker makes
@@ -987,7 +991,7 @@ const TestServer = class {
         // A body is a binary string: one character per byte.
         const body = route !== null ? route.body : 'not found';
         const head = [
-            `HTTP/1.1 ${route !== null ? '200 OK' : '404 Not Found'}`,
+            `HTTP/1.1 ${route !== null ? route.status || '200 OK' : '404 Not Found'}`,
             `Content-Type: ${route !== null ? route.type : 'text/plain'}`,
             `Content-Length: ${body.length}`,
             'Cache-Control: no-store',
@@ -1058,22 +1062,35 @@ const runNetwork = async function() {
             ? JSON.parse(frameDoc.body.dataset.results)
             : null;
         await sleep(3000);
-        report.popupTabsLeft = openTabs()
-            .filter(t => t.linkedBrowser.currentURI.spec.includes('/popup.html')).length;
         const tabId = ext.tabTracker.getId(tab.linkedBrowser);
         const tabContext = µb.tabContextManager.lookup(tabId);
         report.tabAttribution = `tab ${tabId}: uBO's context URL ${tabContext ? tabContext.rawURL : 'none'}`;
         const pageStore = µb.pageStoreFromTabId(tabId);
         report.pageStoreCounts = pageStore ? plain(pageStore.counts) : null;
+        // The same page once more, now that uBO is there. (The profile is
+        // new: on a first install, uBO lets requests through until it's
+        // ready. The `guards` scenario has uBO start again instead.)
+        const popupTabs = ( ) => openTabs()
+            .filter(t => t.linkedBrowser.currentURI.spec.includes('/popup.html')).length;
+        const popupsAtInstall = popupTabs();
+        report.requestsAtInstall = server.requests.length;
+        tab.linkedBrowser.reload();
+        await sleep(5000);
+        report.popupTabsLeft = popupTabs() - popupsAtInstall;
     } catch (ex) {
         failure = String(ex);
     }
     server.stop();
-    const leaks = server.requests.filter(p => p.includes('/uxp-blocked/'));
+    const isBlocked = p => p.includes('/uxp-blocked/');
+    const atInstall = server.requests.slice(0, report.requestsAtInstall);
+    const leaks = server.requests.slice(atInstall.length).filter(isBlocked);
     report.summary = {
         app: `${Services.appinfo.name} ${Services.appinfo.version}`,
         uboReadyAfterPageOpened: report.uboReadyAfterPageOpened,
-        noLeaksAtLaunch: leaks.length === 0 ? 'PASS' : `FAIL: ${leaks.join(', ')}`,
+        noLeaks: leaks.length === 0 && server.requests.length > atInstall.length
+            ? 'PASS'
+            : `FAIL: ${leaks.join(', ') || 'not loaded again'}`,
+        servedWhileInstalling: atInstall.filter(isBlocked),
         page: report.page,
         frame: report.frame,
         popupClosed: report.popupTabsLeft === 0 ? 'PASS' : `FAIL (${report.popupTabsLeft} left)`,
@@ -2050,8 +2067,9 @@ const runPopup = async function() {
 // uxp-filtering.test (see the cosmetic scenario for why not 127.0.0.1).
 // HTML filtering, also of a gzip-encoded page, and replace=, both through
 // webRequest.filterResponseData(); redirect= to a web-accessible resource,
-// and a page loading those with and without uBO's secret; header=; csp=
-// and permissions=; strict blocking to document-blocked.html; dns.resolve(),
+// and a page loading those with and without uBO's secret; header=;
+// requestheader=, also of a request which was redirected; csp= and
+// permissions=; strict blocking to document-blocked.html; dns.resolve(),
 // and CNAME uncloaking of a real public hostname (skipped when its CNAME
 // cannot be looked up); the privacy settings uBO controls.
 
@@ -2066,6 +2084,7 @@ const FILTERING_FILTERS = [
     `||${FILTERING_HOST}^*/replace.js$script,replace=/uxpBefore/uxpAfter/`,
     `||${FILTERING_HOST}^*/redirect.js$script,redirect=noop.js`,
     `||${FILTERING_HOST}^*/header.js$script,header=x-uxp-test:blocked`,
+    `||${FILTERING_HOST}^*/data.txt$requestheader=x-uxp-test:blocked`,
     `||${FILTERING_HOST}^*/csp.html$csp=script-src 'none'`,
     `||${FILTERING_HOST}^*/permissions.html$permissions=geolocation=()`,
     `||${FILTERING_HOST}^*/strict.html$document`,
@@ -2153,6 +2172,10 @@ onload="${dataset}.cname = 'loaded'" onerror="${dataset}.cname = 'error'"></body
         return script('window.uxpRedirectedScriptRan = true;');
     case '/header.js':
         return script('window.uxpHeaderScriptRan = true;', [ 'X-Uxp-Test: blocked' ]);
+    case '/data.txt':
+        return { type: 'text/plain', body: 'data' };
+    case '/redirected.txt':
+        return { status: '302 Found', type: 'text/plain', body: '', headers: [ 'Location: /data.txt' ] };
     default:
         return null;
     }
@@ -2214,6 +2237,24 @@ const runFiltering = async function() {
                 withSecret: await pageLoadsImage(page.doc, ext.getURL(`web_accessible_resources/1x1.gif?secret=${secret}`)),
                 withoutSecret: await pageLoadsImage(page.doc, ext.getURL('web_accessible_resources/1x1.gif')),
                 notWebAccessible: await pageLoadsImage(page.doc, ext.getURL('img/icon_16.png')),
+            };
+            // The page's own requests, with and without the header.
+            const fetched = async (path, value) => {
+                const pageWin = Cu.waiveXrays(page.doc.defaultView);
+                const options = value !== '' ? { headers: { 'X-Uxp-Test': value } } : {};
+                try {
+                    const r = await pageWin.fetch(path, Cu.cloneInto(options, pageWin));
+                    return await r.text();
+                } catch {
+                    return 'error';
+                }
+            };
+            report.requestHeader = {
+                matching: await fetched('/data.txt', 'blocked'),
+                other: await fetched('/data.txt', 'kept'),
+                without: await fetched('/data.txt', ''),
+                redirected: await fetched('/redirected.txt', 'blocked'),
+                redirectedOther: await fetched('/redirected.txt', 'kept'),
             };
             page.close();
         });
@@ -2384,6 +2425,9 @@ const runFiltering = async function() {
     const war = report.webAccessible || {};
     checks.webAccessible = pass(war.withSecret === 'loaded' && war.withoutSecret === 'error' && war.notWebAccessible === 'error', war);
     checks.header = pass(page.header === 'error' && page.headerScriptRan === false, [ page.header, page.headerScriptRan ]);
+    const requestHeader = report.requestHeader || {};
+    checks.requestHeader = pass(requestHeader.matching === 'error' && requestHeader.redirected === 'error' &&
+        [ 'other', 'without', 'redirectedOther' ].every(k => requestHeader[k] === 'data'), requestHeader);
     const csp = report.csp || {};
     checks.csp = pass(csp.scriptRan === false && /script-src 'none'/.test(csp.header || ''), csp);
     const permissions = report.permissions || {};
@@ -2444,6 +2488,323 @@ const runFiltering = async function() {
         report.error = failure;
     }
     return report;
+};
+
+/******************************************************************************/
+
+// Guards: what must never get past uBO, nor be mixed up.
+//
+// - A site opens none of uBO's files, by a redirect either.
+// - Requests made while uBO starts wait for its verdict.
+// - removeparam= on a request to another site: the same address but for the
+//   parameter, which the browser's own check of such requests must accept.
+// - Requests from frames without an address of their own are their page's.
+// - What uBO leaves in a page doesn't tell two sites that they have the same
+//   visitor.
+// - Filters for international site names, `:shadow()`, and those added while
+//   the filter lists load.
+// - Popups, however the page opened them, but not what the user opens; a tab
+//   moved to another window.
+
+const GUARDS_HOST = 'uxp-guards.test';
+const GUARDS_OTHER_HOST = 'uxp-guards-other.test';
+const GUARDS_API_HOST = 'uxp-guards-api.test';
+const GUARDS_AD_HOST = 'uxp-guards-ad.test';
+const GUARDS_SCRIPT_HOST = 'uxp-guards-script.test';
+const GUARDS_POPUP_HOST = 'uxp-guards-popup.test';
+const GUARDS_LATE_HOST = 'uxp-guards-late.test';
+const GUARDS_IDN_HOST = 'xn--uxp-bcher-u9a.test';
+const GUARDS_IDN_NAME = 'uxp-b\u00FCcher.test';
+
+const GUARDS_FILTERS = [
+    `||${GUARDS_AD_HOST}^`,
+    `||${GUARDS_API_HOST}^$xhr,removeparam=utm_uxp`,
+    `||${GUARDS_SCRIPT_HOST}^$script,domain=${GUARDS_HOST}`,
+    `||${GUARDS_POPUP_HOST}^$popup`,
+    `${GUARDS_HOST},${GUARDS_OTHER_HOST}##+js(aopr, uxpGuardsRead)`,
+    `${GUARDS_HOST}###uxp-host-has:has(:shadow(.uxp-inner))`,
+    `${GUARDS_HOST}###uxp-host-remove:shadow(.uxp-inner):remove()`,
+    `${GUARDS_IDN_NAME}##.uxp-idn`,
+    `||${GUARDS_IDN_NAME}^$xhr`,
+];
+
+const guardsRoutes = function(path) {
+    const toOwnFile = {
+        '/to-dashboard': 'dashboard.html',
+        '/to-image': 'web_accessible_resources/1x1.gif',
+        '/to-data': 'data:text/html,<title>uxp</title>.html',
+    }[path];
+    if ( toOwnFile !== undefined ) {
+        const location = `Location: ${extension.getURL(toOwnFile)}`;
+        return { status: '302 Found', type: 'text/plain', body: '', headers: [ location ] };
+    }
+    if ( path.endsWith('.html') ) {
+        return {
+            type: 'text/html; charset=utf-8',
+            body: `<!doctype html><title>uxp-guards</title><body>
+<div class="uxp-idn">idn</div><div id="uxp-host-has"></div><div id="uxp-host-remove"></div>
+<script>for ( const host of document.querySelectorAll('[id^="uxp-host-"]') ) {
+    host.attachShadow({ mode: 'open' }).innerHTML = '<b class="uxp-inner">inner</b>';
+}</script></body>`,
+        };
+    }
+    const headers = [ 'Access-Control-Allow-Origin: *' ];
+    if ( path.endsWith('.js') ) {
+        return { type: 'application/javascript', body: 'top.uxpScriptRan = true;', headers };
+    }
+    return { type: 'text/plain', body: 'served', headers };
+};
+
+const runGuards = async function() {
+    const checks = {};
+    const check = async (name, fn) => {
+        try {
+            const { ok, ...seen } = await fn();
+            checks[name] = ok ? 'PASS' : `FAIL: ${JSON.stringify(seen)}`;
+        } catch (ex) {
+            checks[name] = `FAIL: ${ex}`;
+        }
+    };
+    const server = new TestServer(guardsRoutes);
+    server.start();
+    const urlOf = (host, path) => `http://${host}:${server.port}${path}`;
+    const { ext, bgWindow, µb } = await whenUBOReady();
+    const win = Services.wm.getMostRecentWindow('navigator:browser');
+    const isOwn = url => url.startsWith(ext.origin);
+    const pageOf = doc => Cu.waiveXrays(doc.defaultView);
+    // By the page itself: the answer's text, or 'blocked'.
+    const fetched = async (doc, url) => {
+        try {
+            const response = await pageOf(doc).fetch(url);
+            return await response.text();
+        } catch {
+        }
+        return 'blocked';
+    };
+    const displayOf = (doc, node) => doc.defaultView.getComputedStyle(node).display;
+    const page = await openTab(urlOf(GUARDS_HOST, '/page.html'));
+    const other = await openTab(urlOf(GUARDS_OTHER_HOST, '/page.html'));
+
+    await check('ownFilesByRedirect', async ( ) => {
+        const { doc } = page;
+        const frames = [];
+        for ( const path of [ '/to-dashboard', '/to-data' ] ) {
+            const frame = doc.createElement('iframe');
+            frame.src = path;
+            doc.body.appendChild(frame);
+            frames.push(frame);
+        }
+        const tab = win.gBrowser.addTab(urlOf(GUARDS_HOST, '/to-dashboard'));
+        const image = await pageLoadsImage(doc, urlOf(GUARDS_HOST, '/to-image'));
+        await waitFor(( ) => server.requests.filter(r => r.includes('/to-')).length >= 4, 10000, 'the redirects');
+        await sleep(2000);
+        const seen = {
+            image,
+            frames: frames.map(f => `${f.contentDocument.nodePrincipal.originNoSuffix} ${f.contentDocument.documentURI}`),
+            tab: `${tab.linkedBrowser.contentPrincipal.originNoSuffix} ${tab.linkedBrowser.currentURI.spec}`,
+        };
+        win.gBrowser.removeTab(tab);
+        for ( const frame of frames ) { frame.remove(); }
+        return { ok: image === 'error' && [ ...seen.frames, seen.tab ].every(s => isOwn(s) === false), ...seen };
+    });
+
+    await check('removeparamOnOtherSite', async ( ) => {
+        const text = await fetched(page.doc, urlOf(GUARDS_API_HOST, '/api?utm_uxp=1&kept=2'));
+        const requests = server.requests.filter(r => r.startsWith(GUARDS_API_HOST));
+        return { ok: text === 'served' && requests.join() === `${GUARDS_API_HOST}/api?kept=2`, text, requests };
+    });
+
+    await check('framesWithoutAddress', async ( ) => {
+        const { doc } = page;
+        const results = {};
+        for ( const [ name, srcdoc ] of [ [ 'blank', '' ], [ 'srcdoc', '<body>s</body>' ] ] ) {
+            const frame = doc.createElement('iframe');
+            if ( srcdoc !== '' ) { frame.srcdoc = srcdoc; }
+            doc.body.appendChild(frame);
+            await sleep(500);
+            const inner = frame.contentDocument;
+            const script = inner.createElement('script');
+            script.src = urlOf(GUARDS_SCRIPT_HOST, `/${name}.js`);
+            results[name] = await new Promise(resolve => {
+                script.addEventListener('load', ( ) => { resolve('loaded'); });
+                script.addEventListener('error', ( ) => { resolve('error'); });
+                inner.body.appendChild(script);
+            });
+            frame.remove();
+        }
+        return { ok: results.blank === 'error' && results.srcdoc === 'error', ...results };
+    });
+
+    // Where the scripts are, a page reads from an error one of them throws.
+    await check('nothingSharedBySites', async ( ) => {
+        const marks = [], stacks = [];
+        for ( const { doc } of [ page, other ] ) {
+            const url = urlOf(GUARDS_AD_HOST, `/ad.gif?${marks.length}`);
+            const image = doc.createElement('img');
+            image.src = url;
+            doc.body.appendChild(image);
+            await waitFor(( ) => displayOf(doc, image) === 'none', 5000, 'the blocked image to be hidden');
+            marks.push(Array.from(image.attributes, a => a.name).filter(name => name !== 'src'));
+            stacks.push(pageOf(doc).eval(
+                `(( ) => { try { void window.uxpGuardsRead; } catch (ex) { return ex.stack; } return ''; })()`
+            ));
+        }
+        const addresses = stacks.map(stack => (/chrome:[^\s:]+/.exec(stack) || [ '' ])[0]);
+        const own = marks[0].filter(name => marks[1].includes(name) === false);
+        return {
+            ok: marks[0].length === marks[1].length && own.length === marks[0].length &&
+                stacks.every(stack => stack !== '') &&
+                addresses.every(address => /^(?:chrome:\/\/page-scripts\/content\/\d+\.js)?$/.test(address)),
+            marks, addresses, stacks,
+        };
+    });
+
+    await check('shadow', async ( ) => {
+        const { doc } = page;
+        const has = doc.getElementById('uxp-host-has');
+        const remove = pageOf(doc).document.getElementById('uxp-host-remove');
+        const seen = { has: displayOf(doc, has), left: remove.shadowRoot.childElementCount };
+        return { ok: seen.has === 'none' && seen.left === 0, ...seen };
+    });
+
+    await check('internationalNames', async ( ) => {
+        // Its own address has the name as the user sees it.
+        const idn = await openTab(urlOf(GUARDS_IDN_NAME, '/page.html'));
+        await sleep(500);
+        const seen = {
+            hidden: displayOf(idn.doc, idn.doc.querySelector('.uxp-idn')),
+            hiddenElsewhere: displayOf(other.doc, other.doc.querySelector('.uxp-idn')),
+            request: await fetched(page.doc, urlOf(GUARDS_IDN_HOST, '/api')),
+        };
+        idn.close();
+        return { ok: seen.hidden === 'none' && seen.hiddenElsewhere === 'block' && seen.request === 'blocked', ...seen };
+    });
+
+    await check('popups', async ( ) => {
+        const popup = pageOf(page.doc);
+        const link = url => {
+            const a = popup.document.createElement('a');
+            a.href = url;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            popup.document.body.appendChild(a);
+            a.click();
+        };
+        const ways = {
+            plain: url => { popup.open(url); },
+            noopener: url => { popup.open(url, '_blank', 'noopener'); },
+            openerCleared: url => { popup.eval(`window.open(${JSON.stringify(url)}).opener = null;`); },
+            link,
+            ownWindow: url => { popup.open(url, '', 'width=500,height=400'); },
+        };
+        const left = path => openTabs().filter(tab => tab.linkedBrowser.currentURI.spec.endsWith(path));
+        const seen = {};
+        for ( const [ name, open ] of Object.entries(ways) ) {
+            for ( const host of [ GUARDS_POPUP_HOST, GUARDS_OTHER_HOST ] ) {
+                win.gBrowser.selectedTab = page.tab;
+                const path = `/popup-${name}.html`;
+                open(urlOf(host, path));
+                await sleep(2500);
+                const tabs = left(path);
+                const result = tabs.length === 0 ? 'closed' : 'open';
+                seen[name] = `${seen[name] || ''}${result} `;
+                for ( const tab of tabs ) {
+                    tab.ownerDocument.defaultView.gBrowser.removeTab(tab);
+                }
+                await sleep(300);
+            }
+        }
+        return { ok: Object.values(seen).every(s => s === 'closed open '), ...seen };
+    });
+
+    // The user's own clicks on a link to a site whose popups are blocked.
+    await check('linksOpenedByUser', async ( ) => {
+        const { doc } = page;
+        const seen = {};
+        for ( const [ name, button ] of [ [ 'left', 0 ], [ 'middle', 1 ] ] ) {
+            win.gBrowser.selectedTab = page.tab;
+            const path = `/user-${name}.html`;
+            const link = doc.createElement('a');
+            link.href = urlOf(GUARDS_POPUP_HOST, path);
+            link.target = '_blank';
+            link.rel = 'noopener';
+            link.textContent = 'link';
+            link.style.cssText = 'position:fixed;top:0;left:0;width:80px;height:40px';
+            doc.body.appendChild(link);
+            await sleep(500);
+            const utils = doc.defaultView.QueryInterface(Ci.nsIInterfaceRequestor)
+                .getInterface(Ci.nsIDOMWindowUtils);
+            for ( const type of [ 'mousedown', 'mouseup' ] ) {
+                utils.sendMouseEvent(type, 20, 20, button, 1, 0);
+                await sleep(80);
+            }
+            await sleep(2500);
+            link.remove();
+            const tabs = openTabs().filter(tab => tab.linkedBrowser.currentURI.spec.endsWith(path));
+            seen[name] = tabs.length;
+            for ( const tab of tabs ) {
+                tab.ownerDocument.defaultView.gBrowser.removeTab(tab);
+            }
+        }
+        return { ok: seen.left === 1 && seen.middle === 1, ...seen };
+    });
+
+    await check('movedTab', async ( ) => {
+        const background = Cu.waiveXrays(bgWindow);
+        const committed = [];
+        const listener = Cu.exportFunction(details => {
+            committed.push(Cu.waiveXrays(details).url);
+        }, background);
+        const { onCommitted } = background.browser.webNavigation;
+        onCommitted.addListener(listener);
+        const newWindow = win.gBrowser.replaceTabWithWindow(other.tab);
+        await sleep(3000);
+        const { selectedBrowser } = newWindow.gBrowser;
+        const url = urlOf(GUARDS_OTHER_HOST, '/moved.html');
+        selectedBrowser.loadURI(url);
+        await sleep(2500);
+        onCommitted.removeListener(listener);
+        const context = µb.tabContextManager.lookup(ext.tabTracker.getId(selectedBrowser));
+        const seen = { commits: committed.filter(u => u === url).length, uboURL: context && context.rawURL };
+        newWindow.close();
+        return { ok: seen.commits === 1 && seen.uboURL === url, ...seen };
+    });
+
+    await check('filtersWhileListsLoad', async ( ) => {
+        const url = urlOf(GUARDS_LATE_HOST, '/api');
+        const before = await fetched(page.doc, url);
+        const first = µb.loadFilterLists();
+        await sleep(500);
+        const { content } = await µb.loadUserFilters();
+        await µb.saveUserFilters(`${content}\n||${GUARDS_LATE_HOST}^`);
+        await µb.loadFilterLists();
+        const after = await fetched(page.doc, url);
+        await first;
+        return { ok: before === 'served' && after === 'blocked', before, after };
+    });
+
+    // Last: uBO starts again.
+    await check('heldWhileStarting', async ( ) => {
+        ext.restartBackground();
+        const requests = [];
+        for ( let i = 0; i < 20; i++ ) {
+            requests.push(fetched(page.doc, urlOf(GUARDS_AD_HOST, `/held${i}`)));
+            await sleep(50);
+        }
+        const results = await Promise.all(requests);
+        const served = server.requests.filter(r => r.includes('/held'));
+        return { ok: results.every(r => r === 'blocked') && served.length === 0, results, served };
+    });
+
+    page.close();
+    server.stop();
+    return {
+        summary: {
+            app: `${Services.appinfo.name} ${Services.appinfo.version}`,
+            checks,
+            ownErrors: ownErrors(consoleLines),
+        },
+    };
 };
 
 /******************************************************************************/
@@ -4141,6 +4502,7 @@ const scenarios = {
     ui: runUI,
     popup: runPopup,
     filtering: runFiltering,
+    guards: runGuards,
     uninstall: ( ) => runUninstall(false),
     'uninstall-disabled': ( ) => runUninstall(true),
     update: runUpdate,
@@ -4160,6 +4522,7 @@ const SCENARIO_FILTERS = {
     cosmetic: COSMETIC_FILTERS,
     ui: UI_FILTERS,
     filtering: FILTERING_FILTERS,
+    guards: GUARDS_FILTERS,
     'stop-busy': STOP_FILTERS,
     upgrade: STOP_FILTERS,
     legacy: STOP_FILTERS,
@@ -4179,6 +4542,10 @@ const SCENARIO_USER_SETTINGS = {
 const SCENARIO_HOSTS = {
     cosmetic: COSMETIC_HOST,
     filtering: FILTERING_HOST,
+    guards: [
+        GUARDS_HOST, GUARDS_OTHER_HOST, GUARDS_API_HOST, GUARDS_AD_HOST, GUARDS_SCRIPT_HOST,
+        GUARDS_POPUP_HOST, GUARDS_LATE_HOST, GUARDS_IDN_HOST,
+    ].join(),
     'stop-busy': STOP_HOST,
     upgrade: STOP_HOST,
     legacy: STOP_HOST,
@@ -4273,9 +4640,12 @@ const start = function(data, reason) {
         if ( SCENARIO_USER_SETTINGS[scenario] !== undefined ) {
             managed.userSettings = SCENARIO_USER_SETTINGS[scenario];
         }
-        Services.prefs.setCharPref(PREF_MANAGED_STORAGE, JSON.stringify(managed));
+        // As UTF-8: filters may be for international site names.
+        const text = Cc['@mozilla.org/supports-string;1'].createInstance(Ci.nsISupportsString);
+        text.data = JSON.stringify(managed);
+        Services.prefs.setComplexValue(PREF_MANAGED_STORAGE, Ci.nsISupportsString, text);
     }
-    if ( scenario === 'network' ) {
+    if ( scenario === 'network' || scenario === 'guards' ) {
         // Let the test page's window.open() through the popup blocker.
         Services.prefs.setBoolPref('dom.disable_open_during_load', false);
     }
