@@ -62,7 +62,8 @@ const makeListenerSet = function(context, set) {
 
 // runtime.connect() ports. Each end belongs to one context; messages are
 // structured-cloned and delivered asynchronously, as in Firefox -- in a
-// microtask if a content script has one of the ends (see dispatchSoon()).
+// microtask if a content script has one of the ends (see dispatchSoon()),
+// unless uBO turned that off (Extension.uxpOptions).
 
 const PortEnd = class {
     constructor(context, name, deliver, sender) {
@@ -194,9 +195,10 @@ const Messaging = class {
 
     connectTo(context, portName, receivers) {
         const name = typeof portName === 'string' ? portName : '';
-        const deliver = context.isContentScript || receivers.some(other => other.isContentScript)
-            ? dispatchSoon
-            : dispatch;
+        const fast = this.extension.uxpOptions.fastMessages && (
+            context.isContentScript || receivers.some(other => other.isContentScript)
+        );
+        const deliver = fast ? dispatchSoon : dispatch;
         const local = new PortEnd(context, name, deliver);
         if ( receivers.length === 0 ) {
             local.remoteDisconnected(NO_RECEIVER);

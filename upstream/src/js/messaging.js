@@ -675,6 +675,8 @@ const retrieveContentScriptParameters = async function(sender, request) {
         collapseBlocked: µb.userSettings.collapseBlocked,
         noGenericCosmeticFiltering,
         noSpecificCosmeticFiltering,
+        // [uBlock-UXP] See vAPI.SafeAnimationFrame in contentscript.js.
+        uxpProceduralBeforePaint: µb.hiddenSettings.uxpProceduralBeforePaint,
     };
 
     request.tabId = tabId;

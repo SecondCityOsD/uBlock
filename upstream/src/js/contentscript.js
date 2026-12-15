@@ -216,10 +216,12 @@ vAPI.SafeAnimationFrame = class {
     // timer which backs the frame is a frame's time: whichever comes first
     // does the job. Not in hidden documents (background tabs), nor past its
     // first ten seconds: frames out of view are never painted. A document
-    // without its window any more has no paint count (it throws).
+    // without its window any more has no paint count (it throws). Unless
+    // turned off (advanced setting uxpProceduralBeforePaint).
     fallbackDelay() {
         try {
             if (
+                vAPI.uxpProceduralBeforePaint !== false &&
                 self.mozPaintCount === 0 && document.hidden === false &&
                 self.performance.now() < 10000
             ) {
@@ -1381,6 +1383,7 @@ vAPI.DOMFilterer = class {
 
         vAPI.noSpecificCosmeticFiltering = noSpecificCosmeticFiltering;
         vAPI.noGenericCosmeticFiltering = noGenericCosmeticFiltering;
+        vAPI.uxpProceduralBeforePaint = response.uxpProceduralBeforePaint; // [uBlock-UXP]
 
         if ( noSpecificCosmeticFiltering && noGenericCosmeticFiltering ) {
             vAPI.domFilterer = null;

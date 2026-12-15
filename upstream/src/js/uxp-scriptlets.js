@@ -258,7 +258,12 @@ const documentScriptlets = new DocumentScriptlets();
 
 export const scripting = {
     async start(getContentScripts, engine) {
-        if ( documentScriptlets.start(engine, getContentScripts) ) { return; }
+        if (
+            µb.hiddenSettings.uxpScriptletsPerPage &&
+            documentScriptlets.start(engine, getContentScripts)
+        ) {
+            return;
+        }
         return vapiScripting.start(getContentScripts);
     },
     reset() {

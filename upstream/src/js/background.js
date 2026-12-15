@@ -92,6 +92,17 @@ const hiddenSettingsDefault = {
     uiStyles: 'unset',
     updateAssetBypassBrowserCache: false,
     userResourcesLocation: 'unset',
+    // [uBlock-UXP] What uBO does differently on UXP, each of which can be
+    // turned off: uBO then does it as on Firefox. From the next page on
+    // for procedural, script filters and shared filters; the others are
+    // read as uBO starts.
+    uxpFastMessages: true,
+    uxpHideBlockedBeforePaint: true,
+    uxpProceduralBeforePaint: true,
+    uxpRequestHeadersOnDemand: true,
+    uxpScriptFiltersInPage: true,
+    uxpScriptletsPerPage: true,
+    uxpSharedGenericFilters: true,
 };
 
 if ( vAPI.webextFlavor.soup.has('devbuild') ) {

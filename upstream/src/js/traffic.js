@@ -1313,8 +1313,12 @@ const requestHeadersOf = self.browser?.uxp?.requestHeaders;
 
 const requestHeadersManager = {
     requests: new Map(),
+    onDemand: false, // [uBlock-UXP]
     start() {
-        if ( requestHeadersOf ) { return; } // [uBlock-UXP]
+        // [uBlock-UXP]
+        this.onDemand = typeof requestHeadersOf === 'function' &&
+            µb.hiddenSettings.uxpRequestHeadersOnDemand;
+        if ( this.onDemand ) { return; }
         const extraInfoSpec = [ 'requestHeaders' ];
         if ( isGecko !== true ) {
             extraInfoSpec.push('extraHeaders');
@@ -1342,7 +1346,7 @@ const requestHeadersManager = {
     },
     lookup(details) {
         // [uBlock-UXP] Read when a header filter asks (see $httpHeaders).
-        if ( requestHeadersOf ) {
+        if ( this.onDemand ) {
             return ( ) => requestHeadersOf(details.requestId) || [];
         }
         return this.requests.get(details.requestId) || [];
@@ -1368,7 +1372,10 @@ const webRequest = {
         return ( ) => {
             vAPI.net.setSuspendableListener(onBeforeRequest);
             // [uBlock-UXP]
-            if ( self.browser?.uxp?.onElementLoad ) {
+            if (
+                self.browser?.uxp?.onElementLoad &&
+                µb.hiddenSettings.uxpHideBlockedBeforePaint
+            ) {
                 self.browser.uxp.onElementLoad.addListener(elementLoadListener(µb));
             }
             vAPI.net.addListener('onHeadersReceived', onHeadersReceived, {

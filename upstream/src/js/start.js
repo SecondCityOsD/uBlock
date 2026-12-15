@@ -287,6 +287,11 @@ const onHiddenSettingsReady = async ( ) => {
             ubolog(`WASM modules ready ${Date.now()-vAPI.T0} ms after launch`);
         });
     }
+
+    // [uBlock-UXP] What the add-on's layer does differently on its own.
+    self.browser?.uxp?.configure?.({
+        fastMessages: µb.hiddenSettings.uxpFastMessages,
+    });
 };
 
 /******************************************************************************/

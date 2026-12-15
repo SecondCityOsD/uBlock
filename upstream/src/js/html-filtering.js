@@ -449,6 +449,7 @@ htmlFilteringEngine.apply = function(doc, details, selectors) {
 const scriptStops = new ScriptStops(regexFromString);
 
 htmlFilteringEngine.stopScripts = function(requestId, selectors) {
+    if ( µb.hiddenSettings.uxpScriptFiltersInPage === false ) { return false; }
     return scriptStops.stop(requestId, selectors);
 };
 

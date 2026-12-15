@@ -1584,11 +1584,17 @@ const ContentScripts = class {
         return out;
     }
 
+    // Sheets are mostly asked for by a message of a page's content script:
+    // added in a microtask, unless uBO turned that off.
+    sheetDelay() {
+        return this.extension.uxpOptions.fastMessages ? nextMicrotask : nextTask;
+    }
+
     async insertCSS(context, args) {
         const [ tabId, details ] = tabIdAndDetails(args);
         const sheet = this.sheetOf(context, details);
         const runAt = checkRunAt(details.runAt);
-        const tab = await this.tabInNextTask(context, tabId, nextMicrotask);
+        const tab = await this.tabInNextTask(context, tabId, this.sheetDelay());
         await Promise.all(this.targetsOf(tab, details).map(win =>
             this.whenFrameReached(win, runAt, frame => { frame.addSheet(sheet); })
         ));
@@ -1597,7 +1603,7 @@ const ContentScripts = class {
     async removeCSS(context, args) {
         const [ tabId, details ] = tabIdAndDetails(args);
         const sheet = this.sheetOf(context, details);
-        const tab = await this.tabInNextTask(context, tabId, nextMicrotask);
+        const tab = await this.tabInNextTask(context, tabId, this.sheetDelay());
         for ( const win of this.targetsOf(tab, details) ) {
             const frame = this.existingContext(win);
             if ( frame !== null ) { frame.removeSheet(sheet); }
@@ -1703,6 +1709,18 @@ const createContentAPIs = function(extension) {
         },
         // Not WebExtension API: what UXP offers besides.
         uxp: {
+            // What uBO turns off of what this layer does on its own
+            // (Extension.uxpOptions): known names, of the same type.
+            configure: apiSync((context, options) => {
+                const { uxpOptions } = extension;
+                const given = context.cloneIn(options);
+                if ( given === null || typeof given !== 'object' ) { return; }
+                for ( const [ name, value ] of Object.entries(given) ) {
+                    if ( Object.prototype.hasOwnProperty.call(uxpOptions, name) === false ) { continue; }
+                    if ( typeof uxpOptions[name] !== typeof value ) { continue; }
+                    uxpOptions[name] = value;
+                }
+            }),
             onElementLoad: scripts.elementLoads.onElementLoad,
             onDocumentStart: scripts.documentScripts.onDocumentStart,
             onSheetsNotShared: scripts.sharedSheets.onNotShared,

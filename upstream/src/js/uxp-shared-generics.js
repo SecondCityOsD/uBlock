@@ -46,6 +46,8 @@
 // as `shared`; its retrieveSpecificSelectors() gives pages the sheets, and
 // the content script (contentscript.js) watches for the searching ones.
 
+import µb from './background.js';
+
 /******************************************************************************/
 
 // The last compound of a selector: the part its element has to match, by
@@ -150,6 +152,11 @@ export class SharedGenerics {
     // Undefined without them: not frozen yet, no generic filters, not UXP,
     // or the browser doesn't share them.
     get() {
+        // Turned off: uBO's own way, from the next page on.
+        if ( µb.hiddenSettings.uxpSharedGenericFilters === false ) {
+            this.drop();
+            return;
+        }
         if ( this.sheets !== undefined ) { return this.sheets; }
         const { engine } = this;
         if ( engine.frozen !== true || engine.lowlyGeneric.size === 0 ) { return; }
