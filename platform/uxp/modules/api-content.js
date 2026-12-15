@@ -413,10 +413,23 @@ const writeTextFile = function(file, text) {
     }
 };
 
+// A text's SHA-256, of the UTF-8 written to its file: what a file is known
+// by, so that the text itself doesn't stay in memory as long as the file.
+const digestOf = function(text) {
+    const converter = Cc['@mozilla.org/intl/scriptableunicodeconverter']
+        .createInstance(Ci.nsIScriptableUnicodeConverter);
+    converter.charset = 'UTF-8';
+    const hash = Cc['@mozilla.org/security/hash;1'].createInstance(Ci.nsICryptoHash);
+    hash.init(Ci.nsICryptoHash.SHA256);
+    // PR_UINT32_MAX: all of the stream.
+    hash.updateFromStream(converter.convertToInputStream(text), 0xFFFFFFFF);
+    return hash.finish(true);
+};
+
 const PageScripts = class {
     constructor() {
         this.dir = null;
-        // By text: { text, file, number, url, holders }
+        // By the digest of its text: { digest, file, number, url, holders }
         this.entries = new Map();
         this.numbers = new Set();
         // The browser quitting doesn't stop the runtime (see
@@ -452,7 +465,8 @@ const PageScripts = class {
 
     // The file holding `text`, shared by all who hold it.
     acquire(text) {
-        let entry = this.entries.get(text);
+        const digest = digestOf(text);
+        let entry = this.entries.get(digest);
         if ( entry === undefined ) {
             const file = this.open().clone();
             let number = 1;
@@ -460,8 +474,8 @@ const PageScripts = class {
             file.append(`${number}.js`);
             writeTextFile(file, text);
             const url = `chrome://${PAGE_SCRIPTS_PACKAGE}/content/${number}.js`;
-            entry = { text, file, number, url, holders: 0 };
-            this.entries.set(text, entry);
+            entry = { digest, file, number, url, holders: 0 };
+            this.entries.set(digest, entry);
             this.numbers.add(number);
             NetUtil.asyncFetch({ uri: entry.url, loadUsingSystemPrincipal: true }, stream => {
                 try {
@@ -476,8 +490,8 @@ const PageScripts = class {
 
     release(entry) {
         entry.holders -= 1;
-        if ( entry.holders !== 0 || this.entries.get(entry.text) !== entry ) { return; }
-        this.entries.delete(entry.text);
+        if ( entry.holders !== 0 || this.entries.get(entry.digest) !== entry ) { return; }
+        this.entries.delete(entry.digest);
         try {
             entry.file.remove(false);
             this.numbers.delete(entry.number);
@@ -1151,16 +1165,17 @@ const ScriptStops = class {
 // its own scripts has run. Listeners get { url, topURL }: the document's
 // address (a blob:'s origin), and for a frame its top page's (or its
 // origin's); and may answer with scripts for that document alone:
-// { key, isolated, main }, code for the content-script sandbox and for the
-// page's own global, which run after the declared content scripts and
-// before the registered ones. uBO gives each document the scriptlets which
-// apply to it (uxp-scriptlets.js), instead of registering per site all
-// those which may.
+// { key, code }, where code() gives { isolated, main }, code for the
+// content-script sandbox and for the page's own global, which run after the
+// declared content scripts and before the registered ones. uBO gives each
+// document the scriptlets which apply to it (uxp-scriptlets.js), instead of
+// registering per site all those which may.
 //
-// The code of a key is read once and kept, the most recently used last: a
-// listener answers the same key for the same code, and many documents get
-// the same. About:blank and srcdoc documents get nothing: scriptlets
-// never run in them (their location's origin is "null").
+// The code of a key is asked for once, there and then, and kept, the most
+// recently used last: a listener answers the same key for the same code,
+// many documents get the same, and the listener keeps no copy of the code
+// for when a key comes back. About:blank and srcdoc documents get nothing:
+// scriptlets never run in them (their location's origin is "null").
 
 const DOCUMENT_SCRIPTS_MAX = 32;
 
@@ -1220,7 +1235,10 @@ const DocumentScripts = class {
         if ( entry !== undefined ) {
             this.known.delete(key);
         } else {
-            const { isolated, main } = answer;
+            if ( typeof answer.code !== 'function' ) { return null; }
+            const code = answer.code();
+            if ( code === null || typeof code !== 'object' ) { return null; }
+            const { isolated, main } = Cu.waiveXrays(code);
             entry = {
                 isolated: typeof isolated === 'string' ? isolated : null,
                 page: typeof main === 'string' ? this.scripts.pageScripts.acquire(main) : null,

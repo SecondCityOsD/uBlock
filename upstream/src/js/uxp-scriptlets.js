@@ -34,8 +34,11 @@
 // (browser.uxp.onDocumentStart, api-content.js), knowing its address and
 // its top page's, in the same process: uBO answers with the scriptlets
 // which apply there, as the page would have chosen them, and only those.
-// The code of a choice is made once and kept (by its scriptlets, not by
-// site): documents of other sites with the same scriptlets reuse it.
+// A choice gets a key, by its scriptlets, not by site; the layer keeps the
+// code of the keys it has seen, so documents of other sites with the same
+// scriptlets reuse it, and asks for the code only of a key it hasn't got.
+// uBO keeps none: the code of a choice is some 40-70 KB, and the layer
+// would hold a copy of each in its own memory anyway.
 //
 // The page's choice needs the top page's address of a frame, which it reads
 // from location.ancestorOrigins: UXP has none (Location.webidl), so there
@@ -51,8 +54,10 @@ import µb from './background.js';
 
 /******************************************************************************/
 
-// Choices whose code is kept, at most.
-const CODE_MAX = 64;
+// Choices whose key is kept, at most: twice as many as the layer keeps the
+// code of (api-content.js, DOCUMENT_SCRIPTS_MAX), so a choice keeps its key
+// as long as the layer may hold its code.
+const KEYS_MAX = 64;
 
 const reIsHTTP = /^https?:\/\//;
 
@@ -100,9 +105,9 @@ const DocumentScriptlets = class {
         // the logger opened or closed.
         this.generation = 0;
         this.count = 0;
-        // Choice ("selector\nselector...") -> { key, isolated, main }, the
-        // most recently used last.
-        this.code = new Map();
+        // Choice ("selector\nselector...") -> key, the most recently used
+        // last.
+        this.keys = new Map();
         // Regex and path targets -> { needle, hn: RegExp, pn: RegExp }
         this.matchers = new Map();
         this.firstPartyRules = null;
@@ -121,7 +126,7 @@ const DocumentScriptlets = class {
     reset() {
         this.generation += 1;
         this.count = 0;
-        this.code.clear();
+        this.keys.clear();
         this.matchers.clear();
         this.firstPartyRules = null;
     }
@@ -143,17 +148,26 @@ const DocumentScriptlets = class {
         const chosen = this.choose(hostname, doc);
         if ( chosen.length === 0 ) { return; }
         const choice = chosen.join('\n');
-        let code = this.code.get(choice);
-        if ( code !== undefined ) {
-            this.code.delete(choice);
+        let key = this.keys.get(choice);
+        if ( key !== undefined ) {
+            this.keys.delete(choice);
         } else {
-            code = this.codeOf(url, chosen);
-            if ( this.code.size >= CODE_MAX ) {
-                this.code.delete(this.code.keys().next().value);
+            this.count += 1;
+            key = `${this.generation}.${this.count}`;
+            if ( this.keys.size >= KEYS_MAX ) {
+                this.keys.delete(this.keys.keys().next().value);
             }
         }
-        this.code.set(choice, code);
-        return code;
+        this.keys.set(choice, key);
+        // The layer asks at once, if at all; after a reset, a key's code
+        // may not be what it was.
+        const { generation } = this;
+        return {
+            key,
+            code: ( ) => generation === this.generation
+                ? this.codeOf(url, chosen)
+                : null,
+        };
     }
 
     // As isTrustedContext() and topFrameRulesMatcher() in the code uBO puts
@@ -243,9 +257,7 @@ const DocumentScriptlets = class {
     codeOf(url, chosen) {
         const scriptlets = new Map(chosen.map(selector => [ selector, { matches: [ '*' ] } ]));
         const result = this.getContentScripts(url, { scriptlets });
-        this.count += 1;
         return {
-            key: `${this.generation}.${this.count}`,
             isolated: result.isolatedCode,
             main: result.mainCode,
         };
