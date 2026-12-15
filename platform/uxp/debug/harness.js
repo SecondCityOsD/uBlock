@@ -4824,6 +4824,8 @@ const runScenario = async function(name) {
     // Read now: the uninstall scenario removes uBO's prefs, these included.
     const linger = getPref('lingerSeconds', 0);
     const autoQuit = getPref('autoQuit', false);
+    // Longer for scripts which visit many pages.
+    const timeout = getPref('scenarioSeconds', 0) * 1000 || SCENARIO_TIMEOUT;
     log(`scenario "${name}": waiting for the browser window`);
     await whenBrowserReady();
     log(`scenario "${name}": running`);
@@ -4831,8 +4833,8 @@ const runScenario = async function(name) {
     try {
         result = await Promise.race([
             scenarios[name](),
-            sleep(SCENARIO_TIMEOUT).then(( ) => {
-                throw new Error(`timed out after ${SCENARIO_TIMEOUT} ms`);
+            sleep(timeout).then(( ) => {
+                throw new Error(`timed out after ${timeout} ms`);
             }),
         ]);
     } catch (ex) {
@@ -4901,6 +4903,13 @@ const start = function(data, reason) {
     // and their filters that way.
     if ( Services.prefs.prefHasUserValue(PREF_MANAGED_STORAGE) === false ) {
         const managed = { advancedSettings: [ [ 'consoleLogLevel', 'info' ] ] };
+        // More of them for a whole run, e.g. the uxp* ones turned off:
+        // advancedSettings='[["uxpFastMessages","false"]]'.
+        const more = JSON.parse(getPref('advancedSettings', '[]'));
+        for ( const entry of more ) {
+            managed.advancedSettings.push(entry);
+            log(`advanced setting: ${entry.join(' ')}`);
+        }
         if ( SCENARIO_FILTERS[scenario] !== undefined ) {
             managed.toOverwrite = { filters: SCENARIO_FILTERS[scenario] };
         }
