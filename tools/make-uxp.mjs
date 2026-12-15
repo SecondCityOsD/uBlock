@@ -62,14 +62,14 @@ import zlib from 'node:zlib';
 // (0 for a new upstream version). manifest.json keeps the plain upstream
 // version: uBO treats any version not matching \d+.\d+.\d+ exactly as a dev
 // build (vapi-common.js), which changes its behavior.
-const UXP_REVISION = 0;
+const UXP_REVISION = 1;
 
 // A beta of that version, 0 for none: em:version then ends in b<UXP_BETA>
 // (1.77.4.1b1), which the browser ranks after 1.77.4 and before 1.77.4.1.
 // A beta is published as a GitHub pre-release only: its build writes no
 // update manifest, so that no install is offered it, and it keeps
 // em:updateURL, so that its testers are offered the next release above it.
-const UXP_BETA = 0;
+const UXP_BETA = 1;
 
 // Not legacy uBO's `ublock0`: both may be registered at once. bootstrap.js
 // loads the runtime from it.
