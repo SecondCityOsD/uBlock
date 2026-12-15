@@ -54,6 +54,8 @@ const DOCUMENT_TOPICS = [
 const NO_HOST_PERMISSION = 'Missing host permission for the tab';
 const NOT_CLONEABLE = 'Script returned non-structured-clonable data';
 const { AUTHOR_SHEET, USER_SHEET } = Ci.nsIDOMWindowUtils;
+// chrome://page-scripts/content/ (see PageScripts)
+const PAGE_SCRIPTS_PACKAGE = 'page-scripts';
 
 /******************************************************************************/
 
@@ -246,24 +248,37 @@ const writeTextFile = function(file, text) {
 const PageScripts = class {
     constructor() {
         this.dir = null;
-        this.package = '';
-        // By text: { text, file, url, holders }
+        // By text: { text, file, number, url, holders }
         this.entries = new Map();
-        this.count = 0;
+        this.numbers = new Set();
+        // The browser quitting doesn't stop the runtime (see
+        // Extension.onAppShutdown()): the folder goes then too, not left
+        // after each session.
+        this.onQuit = { observe: ( ) => { this.stop(); } };
     }
 
-    // The folder and its package, made when first needed.
+    // The folder and its package, made when first needed: in the profile,
+    // not the temporary folder, which may be emptied while the browser
+    // runs; what a browser which crashed left there goes first.
+    // A page can read a script's address (the stack of an Error made as the
+    // script calls it), and the same script runs on many sites: nothing in
+    // it is of this browser or this session, or sites could tell by it that
+    // they have the same visitor.
     open() {
         if ( this.dir !== null ) { return this.dir; }
-        const dir = Services.dirsvc.get('TmpD', Ci.nsIFile);
+        const dir = Services.dirsvc.get('ProfLD', Ci.nsIFile);
         dir.append(`${NAME_PREFIX}-page-scripts`);
+        try {
+            if ( dir.exists() ) { dir.remove(true); }
+        } catch {
+        }
         dir.createUnique(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
         const manifest = dir.clone();
         manifest.append('chrome.manifest');
-        this.package = `p${Math.random().toString(36).slice(2, 12)}`;
-        writeTextFile(manifest, `content ${this.package} ./\n`);
+        writeTextFile(manifest, `content ${PAGE_SCRIPTS_PACKAGE} ./\n`);
         Components.manager.addBootstrappedManifestLocation(dir);
         this.dir = dir;
+        Services.obs.addObserver(this.onQuit, 'profile-before-change', false);
         return dir;
     }
 
@@ -272,11 +287,14 @@ const PageScripts = class {
         let entry = this.entries.get(text);
         if ( entry === undefined ) {
             const file = this.open().clone();
-            const name = `${++this.count}.js`;
-            file.append(name);
+            let number = 1;
+            while ( this.numbers.has(number) ) { number += 1; }
+            file.append(`${number}.js`);
             writeTextFile(file, text);
-            entry = { text, file, url: `chrome://${this.package}/content/${name}`, holders: 0 };
+            const url = `chrome://${PAGE_SCRIPTS_PACKAGE}/content/${number}.js`;
+            entry = { text, file, number, url, holders: 0 };
             this.entries.set(text, entry);
+            this.numbers.add(number);
             NetUtil.asyncFetch({ uri: entry.url, loadUsingSystemPrincipal: true }, stream => {
                 try {
                     stream.close();
@@ -294,6 +312,7 @@ const PageScripts = class {
         this.entries.delete(entry.text);
         try {
             entry.file.remove(false);
+            this.numbers.delete(entry.number);
         } catch {
             // Still open for its first read: it goes with the folder.
         }
@@ -304,6 +323,8 @@ const PageScripts = class {
         if ( dir === null ) { return; }
         this.dir = null;
         this.entries.clear();
+        this.numbers.clear();
+        Services.obs.removeObserver(this.onQuit, 'profile-before-change');
         try {
             Components.manager.removeBootstrappedManifestLocation(dir);
             dir.remove(true);
