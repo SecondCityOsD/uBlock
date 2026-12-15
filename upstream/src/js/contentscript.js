@@ -961,6 +961,7 @@ vAPI.DOMFilterer = class {
     let domChanged = false;
     let scannedCount = 0;
     let stopped = false;
+    let reporting = false; // [uBlock-UXP] See report().
 
     // http://www.cse.yorku.ca/~oz/hash.html#djb2
     //   Must mirror cosmetic filtering compiler's version
@@ -1062,6 +1063,7 @@ vAPI.DOMFilterer = class {
                 hashes: Array.from(newHashes),
                 exceptions: domFilterer.exceptions,
                 safeOnly,
+                dontInject: reporting, // [uBlock-UXP]
             });
         promise.then(response => {
             processSurveyResults(response);
@@ -1091,7 +1093,8 @@ vAPI.DOMFilterer = class {
         }
         scannedCount += scanned;
         if ( scannedCount >= maxSurveyNodes ) {
-            stop();
+            // [uBlock-UXP] The logger's: the shared sheets stay.
+            if ( reporting ) { stopReporting(); } else { stop(); }
         }
         processedSet.clear();
         getSurveyResults();
@@ -1137,6 +1140,8 @@ vAPI.DOMFilterer = class {
             return;
         }
         //console.info(`[domSurveyor][${hostname}] Shutting down, too many misses`);
+        // [uBlock-UXP] Only the logger's survey: the shared sheets stay.
+        if ( reporting ) { return stopReporting(); }
         stop();
         self.vAPI.messaging.send('contentscript', {
             what: 'disableGenericCosmeticFilteringSurveyor',
@@ -1245,12 +1250,12 @@ vAPI.DOMFilterer = class {
     };
 
     // [uBlock-UXP] For the features which need to know the generic filters a
-    // page has, in the logger's, the popup panel's and the reporter's scripts:
-    // surveyed when they ask. The highly generic ones are all in the shared
-    // sheets, or in the page's own with the excepted ones: asked for once.
+    // page has, in the popup panel's, the reporter's and the inspector's
+    // scripts: surveyed when they ask. The highly generic ones are all in the
+    // shared sheets, or in the page's own with the excepted ones: asked for
+    // once.
     let highlyGeneric;
-    const resolve = async ( ) => {
-        if ( domObserver !== undefined || domFilterer === undefined ) { return; }
+    const addHighlyGeneric = ( ) => {
         highlyGeneric ??= self.vAPI.messaging.send('contentscript', {
             what: 'retrieveGenericCosmeticSelectors',
             exceptions: domFilterer.exceptions,
@@ -1258,7 +1263,13 @@ vAPI.DOMFilterer = class {
         }).then(response => {
             domFilterer.addCSS(response?.result?.injectedCSS);
         });
-        await highlyGeneric;
+        return highlyGeneric;
+    };
+    const resolve = async ( ) => {
+        if ( domFilterer === undefined ) { return; }
+        // A survey runs, uBO's or the logger's: what it found is known.
+        if ( domObserver !== undefined ) { return highlyGeneric; }
+        await addHighlyGeneric();
         const ask = async safeOnly => {
             if ( newHashes.size === 0 ) { return; }
             const hashes = Array.from(newHashes);
@@ -1289,7 +1300,27 @@ vAPI.DOMFilterer = class {
         await ask(false);
     };
 
-    self.vAPI.domSurveyor = { start, addHashes, watch, resolve };
+    // [uBlock-UXP] For the logger, which lists the filters which hit a page
+    // (scriptlets/cosmetic-logger.js) from those the filterer knows: on a page
+    // with shared sheets, uBO's survey, but one which injects nothing -- the
+    // sheets hide all already. The page is filtered as when the logger is
+    // closed. Until it closes: the logger's script stops it then.
+    const report = ( ) => {
+        if ( stopped || domObserver !== undefined || domFilterer === undefined ) { return; }
+        reporting = true;
+        addHighlyGeneric();
+        start({ hostname });
+    };
+    const stopReporting = ( ) => {
+        if ( reporting === false ) { return; }
+        reporting = false;
+        pendingLists.length = 0;
+        surveyTimer.clear();
+        domObserver?.disconnect();
+        domObserver = undefined;
+    };
+
+    self.vAPI.domSurveyor = { start, addHashes, watch, resolve, report, stopReporting };
 }
 
 /******************************************************************************/

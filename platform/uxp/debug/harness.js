@@ -1137,6 +1137,8 @@ const COSMETIC_FILTERS = [
     '##.uxp-generic-ad',
     // Highly generic: neither a class nor an id.
     '##[data-uxp-high-generic-ad]',
+    // For an element the logger's check adds.
+    '##.uxp-generic-late',
     // Names neither the class nor the id by which the generic one hides it.
     `${STYLED_HOST}##div[data-uxp-styled]:style(display: block !important)`,
     // Hides: the test site keeps the shared sheets.
@@ -1385,6 +1387,105 @@ const checkStyleShows = async function(port) {
     }
     const out = stateOf();
     page.close();
+    return out;
+};
+
+// The logger open: pages keep the shared sheets, and the logger lists the
+// generic filters which hit them, the shared sheets' and one added late, from
+// a survey which injects nothing (report() in contentscript.js) and which
+// stops when the logger closes (uBO tells the pages, as here).
+const LOGGER_EXPECTED = {
+    genericBy: 'shared sheet',
+    highGenericBy: 'shared sheet',
+    loggedGeneric: true,
+    loggedHighGeneric: true,
+    loggedLate: true,
+    surveyedWhileOpen: true,
+    surveyedAfterClose: false,
+};
+
+const checkLoggerOpen = async function(bgWindow, ext, port) {
+    const page = Cu.waiveXrays(bgWindow);
+    const { listeners } = page.vAPI.messaging;
+    const ask = (channel, msg) => new Promise(resolve => {
+        sleep(5000).then(( ) => { resolve(null); });
+        listeners.get(channel).fn(
+            Cu.cloneInto(msg, page),
+            Cu.cloneInto({ privileged: true }, page),
+            Cu.exportFunction(r => { resolve(plain(r)); }, page)
+        );
+    });
+    // Reading empties the logger's buffer: what each read gives is kept.
+    const ownerId = 271828;
+    const logged = new Set();
+    let tabId;
+    const read = async ( ) => {
+        const r = await ask('loggerUI', { what: 'readAll', ownerId });
+        for ( const entry of r && r.entries || [] ) {
+            let details;
+            try { details = JSON.parse(entry); } catch { continue; }
+            if ( details.realm !== 'cosmetic' || details.tabId !== tabId ) { continue; }
+            logged.add(details.filter.raw);
+        }
+    };
+    // The page's surveys: uBO's for the logger only (they inject nothing).
+    const handler = listeners.get('contentscript');
+    const handle = handler.fn;
+    let surveys = 0;
+    handler.fn = Cu.exportFunction((msg, sender, callback) => {
+        if (
+            msg.what === 'retrieveGenericCosmeticSelectors' &&
+            msg.dontInject === true && sender.tabId === tabId
+        ) {
+            surveys += 1;
+        }
+        return handle(msg, sender, callback);
+    }, page);
+    const out = {};
+    let tab;
+    try {
+        await read();
+        tab = await openTab(`http://${COSMETIC_HOST}:${port}/cosmetic.html`);
+        tabId = ext.tabTracker.getId(tab.tab.linkedBrowser);
+        // As waitFor(), the logger read in between.
+        const until = async test => {
+            const deadline = Date.now() + 15000;
+            for (;;) {
+                await read();
+                if ( test() || Date.now() > deadline ) { return; }
+                await sleep(250);
+            }
+        };
+        await until(( ) =>
+            logged.has('##.uxp-generic-ad') && logged.has('##[data-uxp-high-generic-ad]')
+        );
+        out.genericBy = hidingSheetOf(tab.doc, 'generic');
+        out.highGenericBy = hidingSheetOf(tab.doc, 'highGeneric');
+        out.loggedGeneric = logged.has('##.uxp-generic-ad');
+        out.loggedHighGeneric = logged.has('##[data-uxp-high-generic-ad]');
+        const add = className => {
+            const div = tab.doc.createElement('div');
+            div.className = className;
+            div.textContent = 'ad';
+            tab.doc.body.appendChild(div);
+        };
+        add('uxp-generic-late');
+        await until(( ) => logged.has('##.uxp-generic-late'));
+        out.loggedLate = logged.has('##.uxp-generic-late');
+        out.surveyedWhileOpen = surveys !== 0;
+        await callBackground(bgWindow, 'tabs.sendMessage', tabId, { broadcast: true, what: 'loggerDisabled' });
+        await sleep(500);
+        const before = surveys;
+        add('uxp-after-close');
+        await sleep(1500);
+        out.surveyedAfterClose = surveys !== before;
+    } catch (ex) {
+        out.error = String(ex);
+    } finally {
+        handler.fn = handle;
+        await ask('loggerUI', { what: 'releaseView', ownerId });
+        if ( tab ) { tab.close(); }
+    }
     return out;
 };
 
@@ -1709,6 +1810,9 @@ const runCosmetic = async function() {
         page.close();
         report.scriptletLookup = await checkScriptletLookup(µb, server.port);
         report.styleShows = await checkStyleShows(server.port);
+        // uBO turns its logger off once it is left unread for 30 s: the
+        // check after this one runs with it on, as pages do then.
+        report.logger = await checkLoggerOpen(bgWindow, ext, server.port);
         // Last: it lasts the session.
         report.sheetsNotShared = await checkSheetsNotShared(ext, server.port);
     } catch (ex) {
@@ -1729,6 +1833,7 @@ const runCosmetic = async function() {
         sheetsNotShared: report.sheetsNotShared &&
             verdicts(report.sheetsNotShared, SHEETS_NOT_SHARED_EXPECTED),
         styleShows: report.styleShows && verdicts(report.styleShows, STYLE_SHOWS_EXPECTED),
+        logger: report.logger && verdicts(report.logger, LOGGER_EXPECTED),
         api: api && verdicts(api, API_EXPECTED),
         requestIdleCallback: report.requestIdleCallback,
         contentScripts: report.contentScripts,

@@ -289,6 +289,10 @@ const handlers = {
         }
         handlers.onFiltersetChanged(vAPI.domFilterer.getAllSelectors());
         vAPI.domFilterer.addListener(handlers);
+        // [uBlock-UXP] Where the generic filters are in shared sheets, the
+        // filterer learns which ones the page has from a survey made for the
+        // logger (report() in contentscript.js).
+        vAPI.domSurveyor?.report?.();
         attributeObserver.observe(document.body, {
             attributes: true,
             subtree: true
@@ -326,6 +330,7 @@ function shutdown() {
     processTimer.clear();
     attributeObserver.disconnect();
     if ( typeof vAPI !== 'object' ) { return; }
+    vAPI.domSurveyor?.stopReporting?.(); // [uBlock-UXP]
     if ( vAPI.domFilterer instanceof Object ) {
         vAPI.domFilterer.removeListener(handlers);
     }
