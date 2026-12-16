@@ -42,7 +42,26 @@
 // gives them µb and the logger. This module doesn't import background.js:
 // that kept uBO's background page from starting, with no error shown, on
 // both browsers, wherever traffic.js imported this (the cause, in how UXP
-// loads the modules, wasn't pinned down).
+// loads the modules, wasn't pinned down). broadcast.js, which imports none
+// of uBO's own state, is fine.
+
+import { onBroadcast } from './broadcast.js';
+
+// The layer keeps a document's answers, by URL, and asks once per load (see
+// ElementLoads in api-content.js). When filtering changes (the site trusted,
+// a rule or a list changed), they are dropped: what the page loads next is
+// asked about again, as each request is on Firefox. Kept, a script refused
+// or an image hidden before the site was trusted would stay so until the
+// page is reloaded.
+let filteringChanges = null;    // the BroadcastChannel, kept referenced
+
+const forgetOnFilteringChange = ( ) => {
+    if ( filteringChanges !== null ) { return; }
+    filteringChanges = onBroadcast(msg => {
+        if ( msg.what !== 'filteringBehaviorChanged' ) { return; }
+        self.browser.uxp.forgetLoadAnswers?.();
+    });
+};
 
 // As in onBeforeRequest() (traffic.js): a page's first loads may come before
 // uBO knows of its navigation.
@@ -56,6 +75,7 @@ const pageStoreOf = (µb, tabId) => {
 };
 
 export const elementLoadListener = µb => {
+    forgetOnFilteringChange();
     const context = new µb.FilteringContext();
     return details => {
         if ( µb.userSettings.collapseBlocked !== true ) { return; }
@@ -70,6 +90,7 @@ export const elementLoadListener = µb => {
 };
 
 export const loadRefusalListener = (µb, logger) => {
+    forgetOnFilteringChange();
     const context = new µb.FilteringContext();
     return details => {
         const pageStore = pageStoreOf(µb, details.tabId);

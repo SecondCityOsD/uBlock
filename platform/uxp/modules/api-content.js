@@ -773,8 +773,8 @@ const ContentContext = class extends Context {
 // from its channel; an image's from the image loader, then from its
 // channel; a style sheet's from its loader, then from its channel; a script
 // preloaded, then for its element): a document's answers are kept by URL,
-// and the listeners hear of each load once. A listener's Promise cannot be
-// waited for.
+// and the listeners hear of each load once, until filtering changes (see
+// forget()). A listener's Promise cannot be waited for.
 
 // Answers kept per document: a page which keeps loading new images (a
 // counter, an endless list) would have them grow with no end.
@@ -790,8 +790,11 @@ const ElementLoads = class {
         this.attributes = new WeakMap();
         // element -> { url, collapse }: the last load it was asked about
         this.elements = new WeakMap();
-        // document -> { answers, hidden, scanning, observer } (see stateOf())
+        // document -> { answers, epoch, hidden, scanning, watched } (see
+        // stateOf())
         this.documents = new WeakMap();
+        // Answers kept from before the last forget() are dropped.
+        this.answersEpoch = 0;
         // The elements whose loads of a type uBO collapses (domCollapser):
         // not a video for its poster image.
         const p = Ci.nsIContentPolicy;
@@ -909,6 +912,7 @@ const ElementLoads = class {
         if ( state === undefined ) {
             state = {
                 answers: new Map(),     // "type url" -> collapse
+                epoch: this.answersEpoch,
                 hidden: new Set(),      // the URLs of images to hide
                 scanning: false,
                 watched: false,         // the parser's images (watchParser())
@@ -925,7 +929,11 @@ const ElementLoads = class {
     answerOf(doc, policyType, location, requestOrigin, node, requestPrincipal) {
         const key = `${policyType} ${location.spec}`;
         const known = this.documents.get(doc);
-        if ( known !== undefined && known.answers.has(key) ) {
+        if (
+            known !== undefined &&
+            known.epoch === this.answersEpoch &&
+            known.answers.has(key)
+        ) {
             return known.answers.get(key);
         }
         const { webRequest } = this.extension;
@@ -938,10 +946,19 @@ const ElementLoads = class {
         const answer = this.refusableTypes.has(policyType)
             ? this.ask(this.onBeforeLoad, details, 'cancel')
             : this.ask(this.onElementLoad, details, 'collapse');
-        const { answers } = this.stateOf(doc);
-        if ( answers.size >= ELEMENT_ANSWERS_MAX ) { answers.clear(); }
-        answers.set(key, answer);
+        const state = this.stateOf(doc);
+        if ( state.epoch !== this.answersEpoch || state.answers.size >= ELEMENT_ANSWERS_MAX ) {
+            state.answers.clear();
+            state.epoch = this.answersEpoch;
+        }
+        state.answers.set(key, answer);
         return answer;
+    }
+
+    // uBO's filtering changed: what the documents load next is asked about
+    // again.
+    forget() {
+        this.answersEpoch += 1;
     }
 
     ask(event, details, field) {
@@ -1782,6 +1799,7 @@ const createContentAPIs = function(extension) {
             }),
             onElementLoad: scripts.elementLoads.onElementLoad,
             onBeforeLoad: scripts.elementLoads.onBeforeLoad,
+            forgetLoadAnswers: apiSync(( ) => { scripts.elementLoads.forget(); }),
             onDocumentStart: scripts.documentScripts.onDocumentStart,
             onSheetsNotShared: scripts.sharedSheets.onNotShared,
             registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),
