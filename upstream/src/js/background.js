@@ -100,6 +100,7 @@ const hiddenSettingsDefault = {
     uxpHideBlockedBeforePaint: true,
     uxpOffThreadResponses: true,
     uxpProceduralBeforePaint: true,
+    uxpRefuseBlockedLoads: true,
     uxpRequestHeadersOnDemand: true,
     uxpScriptFiltersInPage: true,
     uxpScriptletsPerPage: true,

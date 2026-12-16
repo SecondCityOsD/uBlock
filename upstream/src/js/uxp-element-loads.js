@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin for UXP - blocked elements hidden before they are painted
+    uBlock Origin for UXP - blocked loads judged before their request exists
     Copyright (C) 2026-present uBlock-UXP contributors
 
     This program is free software: you can redistribute it and/or modify
@@ -25,36 +25,62 @@
 // collapser (domCollapser in contentscript.js) only learns of a blocked
 // element from its error event, then asks; the empty box shows meanwhile.
 // It still runs, for what is only blocked later (CNAME uncloaking,
-// redirects). A filtering context of its own: this may run while a page's
-// script runs, whatever uBO was doing with the shared one. A frame's own
-// frameId isn't known yet (-1): filterRequest() needs it for click-to-load
-// only, whose frames are redirected on their first load, never hidden.
+// redirects). Each listener has a filtering context of its own: it may run
+// while a page's script runs, whatever uBO was doing with the shared one. A
+// frame's own frameId isn't known yet (-1): filterRequest() needs it for
+// click-to-load only, whose frames are redirected on their first load,
+// never hidden.
 //
-// The listener is made by traffic.js, with uBO's network listeners, which
-// gives it µb. This module doesn't import background.js: that kept uBO's
-// background page from starting, with no error shown, on both browsers,
-// wherever traffic.js imported this (the cause, in how UXP loads the
-// modules, wasn't pinned down).
+// Scripts and style sheets (browser.uxp.onBeforeLoad): one which uBO blocks
+// outright is refused before its request exists, and the HTML parser goes
+// on at once, instead of waiting for the request to be made, blocked and
+// its end reported back. Counted and logged here, as onBeforeRequest()
+// (traffic.js) does, since no request follows. What is redirected or only
+// blocked once its name is uncloaked (CNAME) goes on to be a request.
+//
+// The listeners are made by traffic.js, with uBO's network listeners, which
+// gives them µb and the logger. This module doesn't import background.js:
+// that kept uBO's background page from starting, with no error shown, on
+// both browsers, wherever traffic.js imported this (the cause, in how UXP
+// loads the modules, wasn't pinned down).
+
+// As in onBeforeRequest() (traffic.js): a page's first loads may come before
+// uBO knows of its navigation.
+const pageStoreOf = (µb, tabId) => {
+    const pageStore = µb.pageStoreFromTabId(tabId);
+    if ( pageStore !== null ) { return pageStore; }
+    const tabContext = µb.tabContextManager.mustLookup(tabId);
+    if ( tabContext.tabId < 0 ) { return null; }
+    vAPI.tabs.onNavigation({ tabId, frameId: 0, url: tabContext.rawURL });
+    return µb.pageStoreFromTabId(tabId);
+};
 
 export const elementLoadListener = µb => {
     const context = new µb.FilteringContext();
     return details => {
         if ( µb.userSettings.collapseBlocked !== true ) { return; }
-        const { tabId } = details;
-        let pageStore = µb.pageStoreFromTabId(tabId);
-        // As in onBeforeRequest() (traffic.js): a page's first elements may
-        // come before uBO knows of its navigation.
-        if ( pageStore === null ) {
-            const tabContext = µb.tabContextManager.mustLookup(tabId);
-            if ( tabContext.tabId < 0 ) { return; }
-            vAPI.tabs.onNavigation({ tabId, frameId: 0, url: tabContext.rawURL });
-            pageStore = µb.pageStoreFromTabId(tabId);
-            if ( pageStore === null ) { return; }
-        }
+        const pageStore = pageStoreOf(µb, details.tabId);
+        if ( pageStore === null ) { return; }
         const fctxt = context.fromWebrequestDetails(details);
         if ( pageStore.collapsibleResources.has(fctxt.itype) === false ) { return; }
         if ( pageStore.filterRequest(fctxt) !== 1 ) { return; }
         if ( fctxt.redirectURL !== undefined ) { return; }
         return { collapse: true };
+    };
+};
+
+export const loadRefusalListener = (µb, logger) => {
+    const context = new µb.FilteringContext();
+    return details => {
+        const pageStore = pageStoreOf(µb, details.tabId);
+        if ( pageStore === null ) { return; }
+        const fctxt = context.fromWebrequestDetails(details);
+        if ( pageStore.filterRequest(fctxt) !== 1 ) { return; }
+        if ( fctxt.redirectURL !== undefined ) { return; }
+        pageStore.journalAddRequest(fctxt, 1);
+        if ( logger.enabled ) {
+            fctxt.setRealm('network').toLogger();
+        }
+        return { cancel: true };
     };
 };

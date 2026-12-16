@@ -553,7 +553,8 @@ const ExtensionProtocol = class {
 //   extension's webRequest.onBeforeRequest listeners, which may cancel it
 //   (see api-webrequest.js, onResourceLoad()).
 // - Page elements loading what they show, which the extension may hide
-//   there and then (see api-content.js, ElementLoads).
+//   there and then, and scripts and style sheets it would block, refused
+//   before their request is made (see api-content.js, ElementLoads).
 
 const ContentPolicy = class {
     constructor(extension) {
@@ -619,12 +620,17 @@ const ContentPolicy = class {
             return this.shouldLoadResource(contentType, location, requestOrigin, context, extra, requestPrincipal);
         }
         const { elementLoads } = this.extension;
-        if ( elementLoads !== null && elementLoads.watches(contentType) ) {
-            try {
+        if ( elementLoads === null ) { return this.ACCEPT; }
+        try {
+            if ( elementLoads.refusable(contentType) ) {
+                if ( elementLoads.refuses(contentType, location, requestOrigin, context, requestPrincipal) ) {
+                    return this.REJECT;
+                }
+            } else if ( elementLoads.watches(contentType) ) {
                 elementLoads.onLoad(contentType, location, requestOrigin, context, requestPrincipal);
-            } catch (ex) {
-                Cu.reportError(ex);
             }
+        } catch (ex) {
+            Cu.reportError(ex);
         }
         return this.ACCEPT;
     }

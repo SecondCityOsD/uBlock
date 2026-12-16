@@ -760,10 +760,21 @@ const ContentContext = class extends Context {
 // the parser adds, each read through wrappers from here, they made a
 // 4,000-element page parse 3 times slower.
 //
+// browser.uxp.onBeforeLoad, the same for scripts and style sheets: a
+// listener answering { cancel: true } has the load refused (see refuses()),
+// and then the request is never made. uBO answers so for what it blocks
+// outright. Made and blocked, a script's request holds the HTML parser
+// until the request's end is reported back, each step behind the page's
+// other tasks: on a test page, 3-4 ms a script, up to 13-19 ms one load in
+// ten; refused, under 1 ms. Gecko also makes a second request for a script
+// whose preload failed.
+//
 // Gecko checks a load more than once (a frame's from its docshell, then
 // from its channel; an image's from the image loader, then from its
-// channel): a document's answers are kept by URL. A listener's Promise
-// cannot be waited for.
+// channel; a style sheet's from its loader, then from its channel; a script
+// preloaded, then for its element): a document's answers are kept by URL,
+// and the listeners hear of each load once. A listener's Promise cannot be
+// waited for.
 
 // Answers kept per document: a page which keeps loading new images (a
 // counter, an endless list) would have them grow with no end.
@@ -796,11 +807,38 @@ const ElementLoads = class {
         for ( const tags of this.tagsByType.values() ) {
             for ( const tag of tags ) { this.tags.add(tag); }
         }
+        this.onBeforeLoad = new EventManager('uxp.onBeforeLoad');
+        this.refusableTypes = new Set([ p.TYPE_SCRIPT, p.TYPE_STYLESHEET ]);
     }
 
     // The content policy asks for each load.
     watches(policyType) {
         return this.tagsByType.has(policyType) && this.onElementLoad.hasListeners;
+    }
+
+    refusable(policyType) {
+        return this.refusableTypes.has(policyType) && this.onBeforeLoad.hasListeners;
+    }
+
+    // Whether the content policy is to refuse a load of a script or style
+    // sheet, for an element of a document in a tab, or for the document
+    // itself (a preload, an @import). A page which listens to the element's
+    // error event may count on hearing of it before the parser goes on, as
+    // on Firefox: its request is made and blocked, as it was. Refused, the
+    // error event comes a task later.
+    refuses(policyType, location, requestOrigin, node, requestPrincipal) {
+        if ( node === null ) { return false; }
+        if ( location.schemeIs('http') === false && location.schemeIs('https') === false ) { return false; }
+        let doc;
+        if ( node.nodeType === 9 ) {
+            doc = node;
+        } else if ( node.nodeType === 1 ) {
+            if ( Services.els.hasListenersFor(node, 'error') ) { return false; }
+            doc = node.ownerDocument;
+        } else {
+            return false;
+        }
+        return this.answerOf(doc, policyType, location, requestOrigin, node, requestPrincipal) === true;
     }
 
     // A new document of a content script.
@@ -880,9 +918,10 @@ const ElementLoads = class {
         return state;
     }
 
-    // The listeners' answer for a load of the document; undefined if the
-    // document isn't in a tab. A frame's own window isn't asked for: Gecko
-    // would make it for us (see policyLoadOf()).
+    // The listeners' answer for a load of the document: whether to hide its
+    // element, or to refuse it; undefined if the document isn't in a tab. A
+    // frame's own window isn't asked for: Gecko would make it for us (see
+    // policyLoadOf()).
     answerOf(doc, policyType, location, requestOrigin, node, requestPrincipal) {
         const key = `${policyType} ${location.spec}`;
         const known = this.documents.get(doc);
@@ -896,18 +935,20 @@ const ElementLoads = class {
             { frameWindow: false }
         );
         if ( details.tabId === -1 ) { return; }
-        const collapse = this.ask(details);
+        const answer = this.refusableTypes.has(policyType)
+            ? this.ask(this.onBeforeLoad, details, 'cancel')
+            : this.ask(this.onElementLoad, details, 'collapse');
         const { answers } = this.stateOf(doc);
         if ( answers.size >= ELEMENT_ANSWERS_MAX ) { answers.clear(); }
-        answers.set(key, collapse);
-        return collapse;
+        answers.set(key, answer);
+        return answer;
     }
 
-    ask(details) {
-        return this.onElementLoad.fire(details).some(({ context, value }) => {
+    ask(event, details, field) {
+        return event.fire(details).some(({ context, value }) => {
             if ( value === null || typeof value !== 'object' ) { return false; }
             try {
-                return context.cloneIn(value).collapse === true;
+                return context.cloneIn(value)[field] === true;
             } catch {
             }
             return false;
@@ -1740,6 +1781,7 @@ const createContentAPIs = function(extension) {
                 }
             }),
             onElementLoad: scripts.elementLoads.onElementLoad,
+            onBeforeLoad: scripts.elementLoads.onBeforeLoad,
             onDocumentStart: scripts.documentScripts.onDocumentStart,
             onSheetsNotShared: scripts.sharedSheets.onNotShared,
             registerSheet: apiSync((context, css) => scripts.sharedSheets.register(css)),

@@ -25,13 +25,16 @@
 
 import * as fc from  './filtering-context.js';
 import * as sfp from './static-filtering-parser.js';
+// [uBlock-UXP]
+import {
+    elementLoadListener,
+    loadRefusalListener,
+} from './uxp-element-loads.js';
 import {
     sessionFirewall,
     sessionSwitches,
     sessionURLFiltering,
 } from './filtering-engines.js';
-// [uBlock-UXP]
-import { elementLoadListener } from './uxp-element-loads.js';
 import htmlFilteringEngine from './html-filtering.js';
 import httpheaderFilteringEngine from './httpheader-filtering.js';
 import { isNetworkURI } from './uri-utils.js';
@@ -1382,6 +1385,12 @@ const webRequest = {
                 µb.hiddenSettings.uxpHideBlockedBeforePaint
             ) {
                 self.browser.uxp.onElementLoad.addListener(elementLoadListener(µb));
+            }
+            if (
+                self.browser?.uxp?.onBeforeLoad &&
+                µb.hiddenSettings.uxpRefuseBlockedLoads
+            ) {
+                self.browser.uxp.onBeforeLoad.addListener(loadRefusalListener(µb, logger));
             }
             vAPI.net.addListener('onHeadersReceived', onHeadersReceived, {
                 urls: [ 'http://*/*', 'https://*/*' ]
