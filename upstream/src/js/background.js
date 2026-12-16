@@ -98,6 +98,7 @@ const hiddenSettingsDefault = {
     // read as uBO starts.
     uxpFastMessages: true,
     uxpHideBlockedBeforePaint: true,
+    uxpOffThreadResponses: true,
     uxpProceduralBeforePaint: true,
     uxpRequestHeadersOnDemand: true,
     uxpScriptFiltersInPage: true,

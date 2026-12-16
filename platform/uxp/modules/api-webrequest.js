@@ -24,6 +24,7 @@
 //                            onSendHeaders
 //   http-on-examine-*        onHeadersReceived, onBeforeRedirect
 //   channel listener         onResponseStarted, onCompleted, onErrorOccurred
+//                            (only while any is listened to: traceRequest())
 // Blocking listeners may return a Promise: the channel is suspended until it
 // settles. The request ID lives in the channel's property bag, which Gecko
 // copies to the new channel on redirect, so it survives redirects as in
@@ -59,6 +60,10 @@ const EXAMINE_TOPICS = [
     'http-on-examine-merged-response',
 ];
 const REDIRECT_STATUSES = new Set([ 301, 302, 303, 307, 308 ]);
+// How often the requests known by ID are looked over (see remember()): at
+// the latest this long after one was added, and when there are this many.
+const LIVE_SWEEP_MS = 30000;
+const LIVE_SWEEP_SIZE = 256;
 const EVENT_NAMES = [
     'onBeforeRequest', 'onBeforeSendHeaders', 'onSendHeaders',
     'onHeadersReceived', 'onAuthRequired', 'onResponseStarted',
@@ -304,11 +309,12 @@ OwnRedirect.prototype.QueryInterface = XPCOMUtils.generateQI([
 /******************************************************************************/
 
 // Wraps a channel's stream listener to see the response start and the end
-// of the request, whatever the outcome. Installed at request time, so it
-// also sees failures and requests the extension cancelled; once the response
-// starts, a stream filter can no longer be attached. After a redirect the
-// wrapper moves to the new channel with the rest of the listener chain: it
-// only reports for its own channel. A request can outlive the extension
+// of the request, whatever the outcome, for the events which tell of them:
+// only on requests made while the extension listens to any (see
+// traceRequest()). Installed at request time, so it also sees failures and
+// requests the extension cancelled. After a redirect the wrapper moves to
+// the new channel with the rest of the listener chain: it only reports for
+// its own channel. A request can outlive the extension
 // (a long download): once webRequest has stopped -- and bootstrap.js may
 // have unloaded this module, globals included -- the wrapper only passes
 // everything on.
@@ -647,9 +653,11 @@ const WebRequestService = class {
         this.priming = false;
         this.primed = [];
         this.primingTimer = null;
-        // Requests a stream filter can still be attached to, by request ID:
-        // until their response starts.
+        // The requests a stream filter may still be attached to, by request
+        // ID (see remember()). Once a response starts, Gecko refuses one.
         this.live = new Map();
+        this.sweepTimer = null;
+        this.sweepSize = LIVE_SWEEP_SIZE;
         // What lets go of each request held for a blocking listener's
         // Promise: stop() does, the extension's answer won't come.
         this.held = new Set();
@@ -679,6 +687,8 @@ const WebRequestService = class {
         for ( const release of Array.from(this.held) ) {
             release();
         }
+        clearTimeout(this.sweepTimer);
+        this.sweepTimer = null;
         this.live.clear();
     }
 
@@ -754,9 +764,9 @@ const WebRequestService = class {
         return { channel, loadInfo, browser, details: null, url: null };
     }
 
-    // The request of a response, as its request was seen and traced at
+    // The request of a response, as its request was seen and remembered at
     // http-on-modify-request (see traceRequest()): its details are not
-    // made again. Null for the others (not traced: WebSocket, a request
+    // made again. Null for the others (not remembered: WebSocket, a request
     // older than this service), which go through requestOf() again.
     tracedRequestOf(channel) {
         let request;
@@ -1093,22 +1103,71 @@ const WebRequestService = class {
         this.dispatch('onBeforeRedirect', request, Object.assign({ redirectUrl }, response));
     }
 
-    // Every request is traced: the tracing listener also tells until when a
-    // stream filter can be attached.
+    // Every request is remembered by its ID, for a stream filter. The
+    // tracing listener goes only on requests made while the extension
+    // listens to the events it tells of, or when uBO turned that off
+    // (uxpOffThreadResponses). A listener written in JavaScript anywhere in
+    // a channel's chain keeps the response on the page's own thread:
+    // Gecko hands a response to another thread only if every listener can
+    // take it there (nsHttpChannel::RetargetDeliveryTo()). Untraced, HTML
+    // goes to the parser's thread and images to the decoders', instead of
+    // each part of them passing through here on the page's thread. uBO
+    // listens to none of those events on UXP (see traffic.js).
     traceRequest(request) {
         // The upgrade machinery of WebSocket channels is left alone.
-        const { type, requestId } = this.baseDetails(request);
+        const { type } = this.baseDetails(request);
         if ( type === 'websocket' ) { return; }
-        const listener = new TracingListener(this, request);
-        try {
-            listener.original = request.channel
-                .QueryInterface(Ci.nsITraceableChannel)
-                .setNewListener(listener);
-        } catch {
-            return;
+        if ( this.tracesResponses() ) {
+            const listener = new TracingListener(this, request);
+            try {
+                listener.original = request.channel
+                    .QueryInterface(Ci.nsITraceableChannel)
+                    .setNewListener(listener);
+            } catch {
+                return;
+            }
         }
-        // After a redirect, the new channel's request takes the same ID.
-        this.live.set(requestId, request);
+        this.remember(request);
+    }
+
+    tracesResponses() {
+        if ( this.extension.uxpOptions.offThreadResponses === false ) { return true; }
+        const { onResponseStarted, onCompleted, onErrorOccurred } = this.events;
+        return onResponseStarted.hasListeners ||
+            onCompleted.hasListeners ||
+            onErrorOccurred.hasListeners;
+    }
+
+    // A request is known by its ID until its response starts, when it is
+    // traced, or else until its channel is done (sweep()). After a redirect,
+    // the new channel's request takes the same ID.
+    remember(request) {
+        this.live.set(request.details.requestId, request);
+        if ( this.live.size >= this.sweepSize ) { this.sweep(); }
+        if ( this.sweepTimer !== null ) { return; }
+        const later = ( ) => {
+            this.sweepTimer = null;
+            this.sweep();
+            if ( this.live.size !== 0 ) {
+                this.sweepTimer = setTimeout(later, LIVE_SWEEP_MS);
+            }
+        };
+        this.sweepTimer = setTimeout(later, LIVE_SWEEP_MS);
+    }
+
+    // Drops the requests whose channel is done: Gecko tells a channel's
+    // listeners of its end once it is no longer pending. A channel is
+    // pending from when it is opened, while it is suspended too.
+    sweep() {
+        for ( const [ requestId, { channel } ] of this.live ) {
+            let open = false;
+            try {
+                open = channel.isPending();
+            } catch {
+            }
+            if ( open === false ) { this.live.delete(requestId); }
+        }
+        this.sweepSize = Math.max(LIVE_SWEEP_SIZE, this.live.size * 2);
     }
 
     forget(request) {
@@ -1157,15 +1216,15 @@ const WebRequestService = class {
         return filter;
     }
 
-    // The channel of a request whose response hasn't started yet, as for
-    // filterResponseData(): browser.uxp.stopScripts() (api-content.js).
+    // The channel of a request known by its ID, as for filterResponseData()
+    // (see remember()): browser.uxp.stopScripts() (api-content.js).
     channelOf(requestId) {
         const request = this.live.get(String(requestId));
         return request !== undefined && request.channel !== null ? request.channel : null;
     }
 
-    // A request's headers as they were sent, while it is known (until its
-    // response starts): see browser.uxp.requestHeaders().
+    // A request's headers as they were sent, while it is known by its ID:
+    // see browser.uxp.requestHeaders().
     requestHeadersOf(requestId) {
         const channel = this.channelOf(requestId);
         return channel !== null ? headersOf(channel, 'visitRequestHeaders') : null;

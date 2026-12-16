@@ -790,7 +790,7 @@ var Extension = class {
         // What this layer does differently from Firefox on its own, unless
         // uBO turns it off (browser.uxp.configure(): its uxp* advanced
         // settings).
-        this.uxpOptions = { fastMessages: true };
+        this.uxpOptions = { fastMessages: true, offThreadResponses: true };
         this.shutdownStarted = false;
         this.consoleListener = {
             observe: message => { this.onConsoleMessage(message); },

@@ -1297,6 +1297,11 @@ function onResponseStarted(details) {
 }
 
 onResponseStarted.start = function() {
+    // [uBlock-UXP] The listener does nothing on Gecko (isGecko above). Our
+    // layer puts a listener of its own on every request's response while
+    // uBO has one, which keeps UXP from handing HTML and images to other
+    // threads (api-webrequest.js, traceRequest()).
+    if ( self.browser?.uxp && µb.hiddenSettings.uxpOffThreadResponses ) { return; }
     browser.webRequest.onResponseStarted.addListener(onResponseStarted, {
         types: [ 'main_frame', 'sub_frame' ],
         urls: [ 'http://*/*', 'https://*/*' ]

@@ -291,6 +291,7 @@ const onHiddenSettingsReady = async ( ) => {
     // [uBlock-UXP] What the add-on's layer does differently on its own.
     self.browser?.uxp?.configure?.({
         fastMessages: µb.hiddenSettings.uxpFastMessages,
+        offThreadResponses: µb.hiddenSettings.uxpOffThreadResponses,
     });
 };
 
