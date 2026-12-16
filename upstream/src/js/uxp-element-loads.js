@@ -37,6 +37,12 @@
 // its end reported back. Counted and logged here, as onBeforeRequest()
 // (traffic.js) does, since no request follows. What is redirected or only
 // blocked once its name is uncloaked (CNAME) goes on to be a request.
+// Off unless the advanced setting uxpRefuseBlockedLoads is turned on: each
+// allowed script and style sheet is then filtered twice, here and as a
+// request (30-50 ms of the page's thread on a script-heavy page), and a
+// refused load isn't quite a blocked request: its error event comes a task
+// later (see refuses() in api-content.js), and it counts once per document
+// and URL.
 //
 // The listeners are made by traffic.js, with uBO's network listeners, which
 // gives them µb and the logger. This module doesn't import background.js:

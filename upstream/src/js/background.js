@@ -95,12 +95,13 @@ const hiddenSettingsDefault = {
     // [uBlock-UXP] What uBO does differently on UXP, each of which can be
     // turned off: uBO then does it as on Firefox. From the next page on
     // for procedural, script filters and shared filters; the others are
-    // read as uBO starts.
+    // read as uBO starts. uxpRefuseBlockedLoads is off until turned on
+    // (see uxp-element-loads.js).
     uxpFastMessages: true,
     uxpHideBlockedBeforePaint: true,
     uxpOffThreadResponses: true,
     uxpProceduralBeforePaint: true,
-    uxpRefuseBlockedLoads: true,
+    uxpRefuseBlockedLoads: false,
     uxpRequestHeadersOnDemand: true,
     uxpScriptFiltersInPage: true,
     uxpScriptletsPerPage: true,
