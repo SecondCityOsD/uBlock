@@ -4528,6 +4528,40 @@ const runScript = async function() {
     return report;
 };
 
+// Hardly any list selected: uBO is ready, and its engine worker done, before
+// the browser has used its cryptography for anything (setUpCryptography() in
+// Extension.jsm). Basilisk quit there, which the launcher reports as "exited".
+const runFewLists = async function() {
+    const report = {};
+    let failure = null;
+    try {
+        const { µb } = await whenUBOReady();
+        report.selected = plain(µb.selectedFilterLists);
+        report.start = await Promise.race([
+            µb.isReadyPromise.then(( ) => 'finished', ex => String(ex)),
+            sleep(20000).then(( ) => 'not finished'),
+        ]);
+        await sleep(4000);
+        report.filters = µb.staticNetFilteringEngine.getFilterCount();
+    } catch (ex) {
+        failure = String(ex);
+    }
+    const pass = (ok, value) => ok ? 'PASS' : `FAIL: ${JSON.stringify(value)}`;
+    report.summary = {
+        app: `${Services.appinfo.name} ${Services.appinfo.version}`,
+        checks: {
+            onlyUserFilters: pass(
+                JSON.stringify(report.selected) === JSON.stringify(SCENARIO_LISTS['few-lists']),
+                report.selected
+            ),
+            started: pass(report.start === 'finished', report.start),
+            filterInUse: pass(report.filters === 1, report.filters),
+        },
+        failure,
+    };
+    return report;
+};
+
 const scenarios = {
     script: runScript,
     probe: runProbes,
@@ -4549,6 +4583,7 @@ const scenarios = {
     stalls: runStalls,
     compile: runCompile,
     reset: runReset,
+    'few-lists': runFewLists,
 };
 
 // Filters and user settings given to uBO through managed storage.
@@ -4563,6 +4598,11 @@ const SCENARIO_FILTERS = {
     legacy: STOP_FILTERS,
     // Its pages opened while uBO reloads (testPage()).
     stalls: STOP_FILTERS,
+    'few-lists': [ '||few-lists.test^' ],
+};
+// The lists selected, where not the default ones.
+const SCENARIO_LISTS = {
+    'few-lists': [ 'user-filters' ],
 };
 const SCENARIO_USER_SETTINGS = {
     // Its filters include a trusted scriptlet.
@@ -4571,6 +4611,7 @@ const SCENARIO_USER_SETTINGS = {
     // Its own update phase only: uBO's updater would overlap the others.
     stalls: [ [ 'autoUpdate', 'false' ] ],
     compile: [ [ 'autoUpdate', 'false' ] ],
+    'few-lists': [ [ 'autoUpdate', 'false' ] ],
 };
 
 // Test pages served under a name of their own (network.dns.localDomains).
@@ -4671,6 +4712,9 @@ const start = function(data, reason) {
         const managed = { advancedSettings: [ [ 'consoleLogLevel', 'info' ] ] };
         if ( SCENARIO_FILTERS[scenario] !== undefined ) {
             managed.toOverwrite = { filters: SCENARIO_FILTERS[scenario] };
+        }
+        if ( SCENARIO_LISTS[scenario] !== undefined ) {
+            managed.adminSettings = { selectedFilterLists: SCENARIO_LISTS[scenario] };
         }
         if ( SCENARIO_USER_SETTINGS[scenario] !== undefined ) {
             managed.userSettings = SCENARIO_USER_SETTINGS[scenario];
