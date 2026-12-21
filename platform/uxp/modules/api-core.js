@@ -61,9 +61,8 @@ const makeListenerSet = function(context, set) {
 /******************************************************************************/
 
 // runtime.connect() ports. Each end belongs to one context; messages are
-// structured-cloned and delivered asynchronously, as in Firefox -- in a
-// microtask if a content script has one of the ends (see dispatchSoon()),
-// unless uBO turned that off (Extension.uxpOptions).
+// structured-cloned and delivered asynchronously, as in Firefox (see
+// Messaging.dispatcherFor()).
 
 const PortEnd = class {
     constructor(context, name, deliver, sender) {
@@ -193,12 +192,19 @@ const Messaging = class {
         return this.connectTo(context, info.name, this.receiversOf(this.onConnect, context));
     }
 
-    connectTo(context, portName, receivers) {
-        const name = typeof portName === 'string' ? portName : '';
+    // How messages between these are passed on: in a microtask if one of them
+    // is a content script (see dispatchSoon()), unless uBO turned that off
+    // (Extension.uxpOptions); otherwise as a task of their own.
+    dispatcherFor(context, receivers) {
         const fast = this.extension.uxpOptions.fastMessages && (
             context.isContentScript || receivers.some(other => other.isContentScript)
         );
-        const deliver = fast ? dispatchSoon : dispatch;
+        return fast ? dispatchSoon : dispatch;
+    }
+
+    connectTo(context, portName, receivers) {
+        const name = typeof portName === 'string' ? portName : '';
+        const deliver = this.dispatcherFor(context, receivers);
         const local = new PortEnd(context, name, deliver);
         if ( receivers.length === 0 ) {
             local.remoteDisconnected(NO_RECEIVER);
@@ -228,8 +234,9 @@ const Messaging = class {
             return Promise.reject(new ExtensionError(NO_RECEIVER));
         }
         const sender = this.senderOf(context);
+        const dispatcher = this.dispatcherFor(context, receivers);
         return new Promise((resolve, reject) => {
-            dispatch(( ) => {
+            dispatcher(( ) => {
                 let settled = false;
                 let pending = 0;
                 // Receivers which will answer later (their listener
