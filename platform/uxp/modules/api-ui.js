@@ -400,7 +400,8 @@ PopupView.EVENTS = [ 'DOMWindowClose', 'DOMContentLoaded', 'load', 'MozScrolledA
 // copies of the palette's buttons: ours keeps its icon properties (set on
 // the element, see BrowserAction.renderWindow()), but the browser window's
 // style sheet is not there to apply them, and Pale Moon's toolbar image
-// strip showed whole instead. The dialog gets a sheet of its own.
+// strip showed whole instead. The dialog gets a sheet of its own, without the
+// badge: a page's count means nothing there.
 
 const CUSTOMIZE_DIALOG_URL = 'chrome://global/content/customizeToolbar.xul';
 
@@ -419,6 +420,9 @@ const customizeDialogStyleOf = id => `
 #${id} .toolbarbutton-icon {
     width: 16px;
     height: 16px;
+}
+#${id} .toolbarbutton-badge {
+    display: none !important;
 }`;
 
 const PaleMoonButton = class {
@@ -800,6 +804,8 @@ const BrowserAction = class {
         this.tabValues = new Map();
         // The badge's corner, the same for every tab.
         this.badgePosition = BADGE_POSITION_DEFAULT;
+        // Whether the button has a tooltip, the same for every tab.
+        this.tooltipVisible = true;
         this.onClicked = new EventManager('browserAction.onClicked');
         this.host = CustomizableUI !== null
             ? new BasiliskButton(this)
@@ -842,12 +848,18 @@ const BrowserAction = class {
         return values !== undefined ? Object.assign({}, this.defaults, values) : this.defaults;
     }
 
-    // The button shows the state of the window's selected tab.
+    // The button shows the state of the window's selected tab. Its label is
+    // the extension's own title: the tab's, which uBO ends with the page's
+    // count, would show under the icon ("Icons and Text") and in Customize.
     renderWindow(win, node = this.host.nodeIn(win)) {
         if ( node === null || !win.gBrowser ) { return; }
         const state = this.stateOf(this.selectedTabIdOf(win));
-        node.setAttribute('label', state.title);
-        node.setAttribute('tooltiptext', state.title);
+        node.setAttribute('label', this.manifestDefaults.title);
+        if ( this.tooltipVisible ) {
+            node.setAttribute('tooltiptext', state.title);
+        } else {
+            node.removeAttribute('tooltiptext');
+        }
         node.setAttribute('badge', state.badgeText);
         if ( state.enabled ) {
             node.removeAttribute('disabled');
@@ -876,6 +888,14 @@ const BrowserAction = class {
             throw new ExtensionError(`Invalid badge position: ${position}`);
         }
         this.badgePosition = position;
+        this.refresh();
+    }
+
+    setTooltipVisible(visible) {
+        if ( typeof visible !== 'boolean' ) {
+            throw new ExtensionError(`Invalid tooltip visibility: ${visible}`);
+        }
+        this.tooltipVisible = visible;
         this.refresh();
     }
 
@@ -1007,6 +1027,11 @@ const BrowserAction = class {
                 this.setBadgePosition(checked(details).position);
             }),
             getBadgePosition: apiAsync(( ) => this.badgePosition),
+            // Not Firefox's either: whether the button has a tooltip, its
+            // title, for every tab ({ visible: true or false }).
+            setTooltipVisible: apiAsync((context, details) => {
+                this.setTooltipVisible(checked(details).visible);
+            }),
             enable: enabler(true),
             disable: enabler(false),
             isEnabled: getter('enabled'),

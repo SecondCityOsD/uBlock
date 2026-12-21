@@ -78,6 +78,14 @@ const iconBadgePositions = new Set([ 'top-left', 'top-right', 'bottom-left', 'bo
     browser.browserAction.setBadgePosition({ position }).catch(( ) => { });
 };
 
+// [uBlock-UXP] "Disable tooltips" is for the toolbar button's tooltip too, not
+// only for the popup panel's and the logger's: browserAction.setTooltipVisible()
+// of the port's runtime. At launch (start.js) and on change.
+µb.applyToolbarTooltip = function() {
+    const visible = this.userSettings.tooltipsDisabled !== true;
+    browser.browserAction.setTooltipVisible({ visible }).catch(( ) => { });
+};
+
 /******************************************************************************/
 
 µb.changeUserSettings = function(name, value) {
@@ -189,6 +197,10 @@ const iconBadgePositions = new Set([ 'top-left', 'top-right', 'bottom-left', 'bo
         if ( this.privacySettingsSupported ) {
             vAPI.browserSettings.set({ 'prefetching': !value });
         }
+        break;
+    // [uBlock-UXP]
+    case 'tooltipsDisabled':
+        this.applyToolbarTooltip();
         break;
     case 'webrtcIPAddressHidden':
         if ( this.privacySettingsSupported ) {
