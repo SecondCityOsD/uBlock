@@ -28,11 +28,14 @@
 
 import * as sfp from './static-filtering-parser.js';
 
+import {
+    FilterCompiler,
+    MAX_TOKEN_LENGTH,
+} from './static-net-filtering.js';
 import { CompiledListWriter } from './static-filtering-io.js';
 import { LineIterator } from './text-utils.js';
 import logger from './logger.js';
 import staticExtFilteringEngine from './static-ext-filtering.js';
-import staticNetFilteringEngine from './static-net-filtering.js';
 
 /******************************************************************************/
 
@@ -56,12 +59,12 @@ export function compileFilterList(rawText, options) {
     const assetName = options.assetKey ? options.assetKey : '?';
     const parser = new sfp.AstFilterParser({
         trustedSource: options.trustedSource === true,
-        maxTokenLength: staticNetFilteringEngine.MAX_TOKEN_LENGTH,
+        maxTokenLength: MAX_TOKEN_LENGTH,
         nativeCssHas: options.env.includes('native_css_has'),
         canFilterResponseBody: options.canFilterResponseBody,
         trustedTokens: options.trustedTokens,
     });
-    const compiler = staticNetFilteringEngine.createCompiler(parser);
+    const compiler = new FilterCompiler();
     const lineIter = new LineIterator(
         sfp.utils.preparser.prune(rawText, options.env)
     );

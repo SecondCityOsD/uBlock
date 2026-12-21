@@ -193,10 +193,16 @@ const assembleUpstream = (des, upstream) => {
     copyDir(path.join(src, 'css'), path.join(des, 'css'));
     copyDir(path.join(src, 'img'), path.join(des, 'img'));
     copyMatching(path.join(src, 'js'), /\.js$/, path.join(des, 'js'));
-    for ( const dir of [ 'resources', 'codemirror', 'scriptlets', 'wasm' ] ) {
+    for ( const dir of [ 'resources', 'codemirror', 'scriptlets' ] ) {
         copyDir(path.join(src, 'js', dir), path.join(des, 'js', dir));
     }
     copyDir(path.join(src, 'lib'), path.join(des, 'lib'));
+    // uBO dropped its WASM support in 1.78, but its package still has the
+    // libraries' WASM files.
+    fs.rmSync(path.join(des, 'lib', 'publicsuffixlist', 'wasm'), { recursive: true });
+    for ( const name of [ 'lz4-block-codec-wasm.js', 'lz4-block-codec.wasm', 'lz4-block-codec.wat' ] ) {
+        fs.rmSync(path.join(des, 'lib', 'lz4', name));
+    }
     copyDir(path.join(src, 'web_accessible_resources'), path.join(des, 'web_accessible_resources'));
     copyDir(path.join(src, '_locales'), path.join(des, '_locales'));
     copyMatching(src, /\.html$/, des);

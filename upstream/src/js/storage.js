@@ -38,8 +38,10 @@ import {
 } from './uxp-engine.js';
 
 // [uBlock-UXP] µb.compileFilters()'s loop is in static-filtering-compiler.js,
-// with the parser (sfp) and the CompiledListWriter it used.
+// with the parser (sfp), the FilterCompiler and the CompiledListWriter it
+// used.
 import { CompiledListReader } from './static-filtering-io.js';
+import { StaticNetFilteringEngine } from './static-net-filtering.js';
 import { compileFilterList } from './static-filtering-compiler.js';
 import cosmeticFilteringEngine from './cosmetic-filtering.js';
 import { getTrustedTokens } from './trusted-tokens.js';
@@ -51,7 +53,6 @@ import punycode from '../lib/punycode.js';
 import { redirectEngine } from './redirect-engine.js';
 import staticExtFilteringEngine from './static-ext-filtering.js';
 import { staticFilteringReverseLookup } from './reverselookup.js';
-import staticNetFilteringEngine from './static-net-filtering.js';
 import µb from './background.js';
 
 /******************************************************************************/
@@ -654,22 +655,20 @@ onBroadcast(msg => {
         assetKey: this.userFiltersPath,
         trustedSource: true,
     });
-    const snfe = staticNetFilteringEngine;
+    const { staticNetFilteringEngine: snfe } = µb;
     const cfe = cosmeticFilteringEngine;
     const acceptedCount = snfe.acceptedCount + cfe.acceptedCount;
     const discardedCount = snfe.discardedCount + cfe.discardedCount;
-    this.applyCompiledFilters(compiledFilters, true);
+    this.applyCompiledFilters(snfe, compiledFilters, true);
     const entry = this.availableFilterLists[this.userFiltersPath];
-    const deltaEntryCount =
-        snfe.acceptedCount +
+    const deltaEntryCount = snfe.acceptedCount +
         cfe.acceptedCount - acceptedCount;
-    const deltaEntryUsedCount =
-        deltaEntryCount -
+    const deltaEntryUsedCount = deltaEntryCount -
         (snfe.discardedCount + cfe.discardedCount - discardedCount);
     entry.entryCount += deltaEntryCount;
     entry.entryUsedCount += deltaEntryUsedCount;
     vAPI.storage.set({ 'availableFilterLists': this.availableFilterLists });
-    staticNetFilteringEngine.freeze();
+    snfe.freeze();
     redirectEngine.freeze();
     staticExtFilteringEngine.freeze();
     this.selfieManager.destroy();
@@ -906,194 +905,151 @@ onBroadcast(msg => {
 
 /******************************************************************************/
 
-{
-    const loadedListKeys = [];
-    let loadingPromise;
-    // [uBlock-UXP] The load to come after the one under way, if asked for.
-    let nextLoadPromise;
-    let t0 = 0;
-    // [uBlock-UXP] Whether this load holds network requests (onFilterListsReady()).
-    let suspended = false;
+// [uBlock-UXP] UXP has no extension process: building the engines here would
+// block the browser for seconds. The network engine is built in a worker, and
+// the page loads what it made as it loads a selfie; here as upstream does if
+// the worker fails. Resolves with the new engine, and with the counts of each
+// list's network filters: { key: [ accepted, discarded ] }.
+const buildNetworkEngine = async function(lists) {
+    const snfe = new StaticNetFilteringEngine();
+    await snfe.init();
+    try {
+        const { selfie, counts } = await uxpBuildNetworkEngine(lists);
+        if ( await snfe.fromSelfie(selfie) !== true ) {
+            throw new Error('fromSelfie() failed');
+        }
+        ubolog('loadFilterLists() Network filters built in a worker');
+        return { snfe, counts };
+    } catch (reason) {
+        ubolog(`loadFilterLists() Network filters built on the page: ${reason}`);
+    }
+    snfe.reset();
+    const counts = {};
+    for ( const { key, compiled } of lists ) {
+        const accepted = snfe.acceptedCount;
+        const discarded = snfe.discardedCount;
+        if ( compiled !== '' ) {
+            snfe.fromCompiled(new CompiledListReader(compiled));
+        }
+        counts[key] = [ snfe.acceptedCount - accepted, snfe.discardedCount - discarded ];
+    }
+    snfe.freeze();
+    return { snfe, counts };
+};
+
+const loadFilterLists = async function() {
+    ubolog('loadFilterLists() Start');
 
     const elapsed = ( ) => `${Date.now() - t0} ms`;
+    const t0 = Date.now();
 
-    const onDone = async ( ) => {
-        ubolog(`loadFilterLists() All filters in memory at ${elapsed()}`);
+    await µb.loadRedirectResources();
+    ubolog(`loadFilterLists() Redirects/scriptlets ready at ${elapsed()}`);
 
-        // [uBlock-UXP] The network engine is built in a worker while the
-        // engines from before filter; then the new engines take their place
-        // and are frozen, in one synchronous step (swapEngines()).
-        const lists = networkLists.splice(0);
-        const built = await buildInWorker(lists);
-        swapEngines(lists, built);
+    const lists = await µb.getAvailableLists();
+    µb.availableFilterLists = lists;
+    ubolog(`loadFilterLists() available lists ready at ${elapsed()}`);
+    vAPI.storage.set({ 'availableFilterLists': µb.availableFilterLists });
 
-        staticNetFilteringEngine.freeze();
-        staticExtFilteringEngine.freeze();
-        redirectEngine.freeze();
-        // [uBlock-UXP] Only if this load held network requests.
-        if ( suspended ) {
-            suspended = false;
-            vAPI.net.unsuspend();
+    logger.writeOne({ realm: 'message',
+        type: 'info',
+        text: 'Reloading all filter lists: start'
+    });
+
+    µb.selfieManager.destroy({ suspend: true });
+    staticFilteringReverseLookup.resetLists();
+
+    // [uBlock-UXP] Each list's compiled form is kept as it comes: its network
+    // part for the worker, its cosmetic part to load as the engines swap.
+    const compiledLists = [];
+    // Build a complete list of assets to pull first
+    const toLoad = [];
+    for ( const assetKey in lists ) {
+        if ( Object.hasOwn(lists, assetKey) === false ) { continue; }
+        if ( lists[assetKey].off ) { continue; }
+        toLoad.push(
+            µb.getCompiledFilterList(assetKey).then(details => {
+                ubolog(`loadFilterLists() Loading filters from ${details.assetKey} at ${elapsed()}`);
+                compiledLists.push({
+                    key: details.assetKey,
+                    compiled: details.content,
+                    firstparty: details.assetKey === µb.userFiltersPath,
+                });
+            })
+        );
+    }
+    await Promise.all(toLoad);
+    const loadedListKeys = compiledLists.map(a => a.key);
+    if ( µb.inMemoryFilters.length !== 0 ) {
+        if ( µb.inMemoryFiltersCompiled === '' ) {
+            µb.inMemoryFiltersCompiled =
+                µb.compileFilters(µb.inMemoryFilters.join('\n'), {
+                    assetKey: 'in-memory',
+                    trustedSource: true,
+                });
         }
-        filteringBehaviorChanged();
-
-        ubolog(`loadFilterLists() All filters ready at ${elapsed()}`);
-
-        logger.writeOne({
-            realm: 'message',
-            type: 'info',
-            text: `Reloading all filter lists: done, took ${elapsed()}`
-        });
-
-        vAPI.storage.set({ 'availableFilterLists': µb.availableFilterLists });
-
-        broadcast({
-            what: 'staticFilteringDataChanged',
-            parseCosmeticFilters: µb.userSettings.parseAllABPHideFilters,
-            ignoreGenericCosmeticFilters: µb.userSettings.ignoreGenericCosmeticFilters,
-            listKeys: loadedListKeys
-        });
-
-        µb.selfieManager.destroy();
-        µb.compiledFormatChanged = false;
-    };
-
-    // [uBlock-UXP] UXP has no extension process: building the engines here
-    // would block the browser for seconds. Each list's compiled form is
-    // kept as it comes, for onDone(): its network part to build that
-    // engine in a worker, its cosmetic part to load as the engines swap.
-    const networkLists = [];
-
-    const applyCompiledFilters = (assetKey, compiled) => {
-        ubolog(`loadFilterLists() Loading filters from ${assetKey} at ${elapsed()}`);
-        networkLists.push({
-            key: assetKey,
-            compiled,
-            firstparty: assetKey === µb.userFiltersPath,
-        });
-        loadedListKeys.push(assetKey);
-    };
-
-    // [uBlock-UXP] The network engine, from the lists' network parts, built
-    // in a worker: { built: { selfie, counts } }, or { reason } it failed.
-    const buildInWorker = async lists => {
-        try {
-            return { built: await uxpBuildNetworkEngine(lists) };
-        } catch (reason) {
-            return { reason };
+        if ( µb.inMemoryFiltersCompiled !== '' ) {
+            compiledLists.push({
+                key: 'in-memory',
+                compiled: µb.inMemoryFiltersCompiled,
+                firstparty: true,
+            });
         }
-    };
+    }
+    ubolog(`loadFilterLists() All compiled filters in memory at ${elapsed()}`);
+
+    const { snfe, counts } = await buildNetworkEngine(compiledLists);
+    ubolog(`loadFilterLists() New static network filtering engine instance created at ${elapsed()}`);
 
     // [uBlock-UXP] The new engines take the place of those in use, in one
     // synchronous step, so that no request and no content script ever sees
-    // them half-loaded: the cosmetic engines from each list's compiled
-    // form, in the order the lists came; the network engine from the
-    // worker's selfie, or built here as upstream does if that failed. A
-    // list's counts are what its cosmetic and its network filters counted.
-    const swapEngines = (lists, { built, reason }) => {
-        const sxfe = staticExtFilteringEngine;
-        const snfe = staticNetFilteringEngine;
-        sxfe.reset();
-        const cosmetic = {};
-        for ( const { key, compiled, firstparty } of lists ) {
-            const accepted = sxfe.acceptedCount;
-            const discarded = sxfe.discardedCount;
-            µb.applyCompiledFilters(compiled, firstparty, false);
-            cosmetic[key] = [ sxfe.acceptedCount - accepted, sxfe.discardedCount - discarded ];
-        }
-        let network;
-        if ( built !== undefined && snfe.fromSelfie(built.selfie) === true ) {
-            network = built.counts;
-            ubolog(`loadFilterLists() Network filters built in a worker at ${elapsed()}`);
-        } else {
-            ubolog(`loadFilterLists() Network filters built on the page: ${reason || 'fromSelfie() failed'}`);
-            snfe.reset();
-            network = {};
-            for ( const { key, compiled } of lists ) {
-                const accepted = snfe.acceptedCount;
-                const discarded = snfe.discardedCount;
-                if ( compiled !== '' ) {
-                    snfe.fromCompiled(new CompiledListReader(compiled));
-                }
-                network[key] = [ snfe.acceptedCount - accepted, snfe.discardedCount - discarded ];
-            }
-        }
-        for ( const { key } of lists ) {
-            if ( Object.hasOwn(µb.availableFilterLists, key) === false ) { continue; }
-            const [ accepted, discarded ] = cosmetic[key];
-            const [ netAccepted, netDiscarded ] = network[key] || [ 0, 0 ];
-            const entry = µb.availableFilterLists[key];
-            entry.entryCount = accepted + netAccepted;
-            entry.entryUsedCount = entry.entryCount - (discarded + netDiscarded);
-        }
-    };
+    // them half-loaded.
+    const sxfe = staticExtFilteringEngine;
+    sxfe.reset();
+    for ( const { key, compiled, firstparty } of compiledLists ) {
+        const accepted = sxfe.acceptedCount;
+        const discarded = sxfe.discardedCount;
+        µb.applyCompiledFilters(null, compiled, firstparty);
+        if ( Object.hasOwn(µb.availableFilterLists, key) === false ) { continue; }
+        const [ netAccepted, netDiscarded ] = counts[key] || [ 0, 0 ];
+        const entry = µb.availableFilterLists[key];
+        entry.entryCount = sxfe.acceptedCount - accepted + netAccepted;
+        entry.entryUsedCount = entry.entryCount -
+            (sxfe.discardedCount - discarded + netDiscarded);
+    }
+    µb.staticNetFilteringEngine = snfe;
+    ubolog(`loadFilterLists() New static network filtering engine instance used at ${elapsed()}`);
 
-    const onFilterListsReady = lists => {
-        logger.writeOne({
-            realm: 'message',
-            type: 'info',
-            text: 'Reloading all filter lists: start'
-        });
+    staticExtFilteringEngine.freeze();
+    redirectEngine.freeze();
+    filteringBehaviorChanged();
+    ubolog(`loadFilterLists() All filters ready at ${elapsed()}`);
 
-        µb.availableFilterLists = lists;
+    logger.writeOne({ realm: 'message',
+        type: 'info',
+        text: `Reloading all filter lists: done, took ${elapsed()}`
+    });
 
-        // [uBlock-UXP] Until uBO filters (a first install, a launch without
-        // its selfie), it holds network requests while it loads, as
-        // upstream. Once it does, a reload doesn't: the engines from before
-        // filter until the new ones take their place (swapEngines()), which
-        // on UXP comes seconds later, as they are built in a worker.
-        if ( µb.readyToFilter !== true && vAPI.Net.canSuspend() ) {
-            vAPI.net.suspend();
-            suspended = true;
-        }
-        networkLists.length = 0;
-        µb.selfieManager.destroy();
-        staticFilteringReverseLookup.resetLists();
+    broadcast({
+        what: 'staticFilteringDataChanged',
+        parseCosmeticFilters: µb.userSettings.parseAllABPHideFilters,
+        ignoreGenericCosmeticFilters: µb.userSettings.ignoreGenericCosmeticFilters,
+        listKeys: loadedListKeys
+    });
 
-        // [uBlock-UXP] Nothing is removed until the engines swap.
-        ubolog(`loadFilterLists() Lists to load at ${elapsed()}`);
+    µb.selfieManager.destroy();
+    µb.compiledFormatChanged = false;
+};
 
-        // We need to build a complete list of assets to pull first: this is
-        // because it *may* happens that some load operations are synchronous:
-        // This happens for assets which do not exist, or assets with no
-        // content.
-        const toLoad = [];
-        for ( const assetKey in lists ) {
-            if ( Object.hasOwn(lists, assetKey) === false ) { continue; }
-            if ( lists[assetKey].off ) { continue; }
-            toLoad.push(
-                µb.getCompiledFilterList(assetKey).then(details => {
-                    applyCompiledFilters(details.assetKey, details.content);
-                })
-            );
-        }
+// [uBlock-UXP] Upstream gives each caller a load of its own, after those
+// asked for before; on UXP one takes seconds in a worker. Whoever asks during
+// a load is given one more, the same for all: the one under way has read the
+// lists to load and the user's filters already. And a load which fails
+// doesn't hold back those after it.
+{
+    let loadingPromise;
+    let nextLoadPromise;
 
-        if ( µb.inMemoryFilters.length !== 0 ) {
-            if ( µb.inMemoryFiltersCompiled === '' ) {
-                µb.inMemoryFiltersCompiled =
-                    µb.compileFilters(µb.inMemoryFilters.join('\n'), {
-                        assetKey: 'in-memory',
-                        trustedSource: true,
-                    });
-            }
-            if ( µb.inMemoryFiltersCompiled !== '' ) {
-                // [uBlock-UXP] With the lists, loaded as the engines swap.
-                networkLists.push({
-                    key: 'in-memory',
-                    compiled: µb.inMemoryFiltersCompiled,
-                    firstparty: true,
-                });
-            }
-        }
-
-        return Promise.all(toLoad);
-    };
-
-    // [uBlock-UXP] Upstream gives whoever asks for a load during another the
-    // one under way, which has read the lists to load and the user's filters
-    // already: the changes since were left out, until some later load. On
-    // Firefox, loading blocks uBO's pages, and few ask meanwhile; on UXP it
-    // takes seconds in a worker. They are given one more load.
     µb.loadFilterLists = function() {
         if ( loadingPromise !== undefined ) {
             if ( nextLoadPromise === undefined ) {
@@ -1105,35 +1061,13 @@ onBroadcast(msg => {
             }
             return nextLoadPromise;
         }
-        ubolog('loadFilterLists() Start');
-        t0 = Date.now();
-        loadedListKeys.length = 0;
-        loadingPromise = this.loadRedirectResources().then(( ) => {
-            ubolog(`loadFilterLists() Redirects/scriptlets ready at ${elapsed()}`);
-            return this.getAvailableLists();
-        }).then(lists => {
-            return onFilterListsReady(lists)
-        }).then(( ) => {
-            // [uBlock-UXP] onDone() waits for the network engine's worker,
-            // and so does whoever awaits loadFilterLists() (start.js before
-            // readyToFilter).
-            return onDone();
-        }).then(( ) => {
+        loadingPromise = loadFilterLists().finally(( ) => {
             loadingPromise = undefined;
-        }, reason => {
-            // A load which failed holds back neither the next one nor the
-            // network requests.
-            loadingPromise = undefined;
-            if ( suspended ) {
-                suspended = false;
-                vAPI.net.unsuspend();
-            }
-            throw reason;
         });
         return loadingPromise;
     };
 
-    // [uBlock-UXP] The load under way, if any (appendUserFilters()).
+    // The load under way, if any (appendUserFilters()).
     µb.filterListsLoading = ( ) => loadingPromise;
 }
 
@@ -1295,13 +1229,13 @@ const compileOptions = details => ({
 //   Added `firstparty` argument: to avoid discarding cosmetic filters when
 //   applying 1st-party filters.
 
-// [uBlock-UXP] withNetwork false leaves the network filters to
-// loadFilterLists(), which builds that engine in a worker.
-µb.applyCompiledFilters = function(rawText, firstparty, withNetwork = true) {
+// [uBlock-UXP] No `snfe`: loadFilterLists() has the network filters loaded in
+// a worker.
+µb.applyCompiledFilters = function(snfe, rawText, firstparty) {
     if ( rawText === '' ) { return; }
     const reader = new CompiledListReader(rawText);
-    if ( withNetwork ) {
-        staticNetFilteringEngine.fromCompiled(reader);
+    if ( snfe !== null ) {
+        snfe.fromCompiled(reader);
     }
     staticExtFilteringEngine.fromCompiledContent(reader, {
         skipGenericCosmetic: this.userSettings.ignoreGenericCosmeticFilters,
@@ -1319,9 +1253,10 @@ const compileOptions = details => ({
             return true;
         }
 
+        ubolog('Loaded redirect/scriptlets resources from scratch');
+
         const fetcher = (path, options = undefined) => {
-            if ( path.startsWith('/web_accessible_resources/') ) {
-                path += `?secret=${vAPI.warSecret.short()}`;
+            if ( path.startsWith(vAPI.Net.warOrigin) ) {
                 return io.fetch(path, options);
             }
             return io.fetchText(path);
@@ -1365,31 +1300,6 @@ const compileOptions = details => ({
 µb.loadPublicSuffixList = async function() {
     const psl = publicSuffixList;
     if ( Boolean(psl.parse) === false ) { return; }
-
-    // WASM is nice but not critical
-    if ( vAPI.canWASM && this.hiddenSettings.disableWebAssembly !== true ) {
-        const wasmModuleFetcher = function(path) {
-            return fetch( `${path}.wasm`, {
-                mode: 'same-origin'
-            }).then(
-                WebAssembly.compileStreaming
-            ).catch(reason => {
-                ubolog(reason);
-            });
-        };
-        let result = false;
-        try {
-            result = await psl.enableWASM(wasmModuleFetcher,
-                './lib/publicsuffixlist/wasm/'
-            );
-        } catch(reason) {
-            ubolog(reason);
-        }
-        if ( result ) {
-            ubolog(`WASM PSL ready ${Date.now()-vAPI.T0} ms after launch`);
-        }
-    }
-
     try {
         const selfie = await io.fromCache(`selfie/${this.pslAssetKey}`);
         if ( psl.fromSelfie(selfie) ) {
@@ -1434,11 +1344,11 @@ const compileOptions = details => ({
                 magic: µb.systemSettings.selfieMagic,
                 availableFilterLists: µb.availableFilterLists,
             }),
-            io.toCache('selfie/staticExtFilteringEngine',
-                staticExtFilteringEngine.toSelfie()
+            staticExtFilteringEngine.toSelfie().then(selfie =>
+                io.toCache('selfie/staticExtFilteringEngine', selfie)
             ),
-            io.toCache('selfie/staticNetFilteringEngine',
-                staticNetFilteringEngine.toSelfie()
+            µb.staticNetFilteringEngine.toSelfie().then(selfie =>
+                io.toCache('selfie/staticNetFilteringEngine', selfie)
             ),
         ]);
         µb.selfieIsInvalid = false;
@@ -1466,7 +1376,7 @@ const compileOptions = details => ({
                     staticExtFilteringEngine.fromSelfie(selfie)
                 ),
                 io.fromCache('selfie/staticNetFilteringEngine').then(selfie =>
-                    staticNetFilteringEngine.fromSelfie(selfie)
+                    µb.staticNetFilteringEngine.fromSelfie(selfie)
                 ),
             ]);
             return r.every(v => v);
@@ -1485,10 +1395,15 @@ const compileOptions = details => ({
             µb.selfieIsInvalid = true;
             ubolog('Filtering engine selfie marked for invalidation');
         }
-        vAPI.alarms.create('createSelfie', {
-            delayInMinutes: (µb.hiddenSettings.selfieDelayInSeconds + 17) / 60,
-        });
-        createTimer.offon({ sec: µb.hiddenSettings.selfieDelayInSeconds });
+        if ( options.suspend !== true ) {
+            vAPI.alarms.create('createSelfie', {
+                delayInMinutes: (µb.hiddenSettings.selfieDelayInSeconds + 17) / 60,
+            });
+            createTimer.offon({ sec: µb.hiddenSettings.selfieDelayInSeconds });
+        } else {
+            vAPI.alarms.clear('createSelfie');
+            createTimer.off();
+        }
     };
 
     const createTimer = vAPI.defer.create(create);
