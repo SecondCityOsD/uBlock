@@ -888,6 +888,8 @@ self.cloud.onPull = function fromCloudData(data, append) {
 self.wikilink = 'https://github.com/gorhill/uBlock/wiki/Dashboard:-Filter-lists';
 
 self.hasUnsavedData = function() {
+    // [uBlock-UXP] No lists shown, none changed.
+    if ( filteringSettingsHash === '' ) { return false; }
     return hashFromCurrentFromSettings() !== filteringSettingsHash;
 };
 

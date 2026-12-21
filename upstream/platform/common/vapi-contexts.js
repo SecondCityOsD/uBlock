@@ -259,12 +259,23 @@ export async function start() {
         }
     };
 
-    const tabs = await webext.tabs.query({ discarded: false });
+    // [uBlock-UXP] Without the listeners below uBO doesn't know which page a
+    // request is for, and lets it through: they are added even if a tab
+    // already open can't be looked at. The caller gets the error after that.
+    let failure;
+    const tabs = await webext.tabs.query({ discarded: false }).catch(reason => {
+        failure = reason;
+        return [];
+    });
     for ( const tab of tabs ) {
         if ( tab.status === 'unloaded' ) { continue; }
-        onTabCreated(tab);
-        if ( isHTTP(tab.url) === false ) { continue; }
-        injectDeclarativeContentScripts(tab.id);
+        try {
+            onTabCreated(tab);
+            if ( isHTTP(tab.url) === false ) { continue; }
+            injectDeclarativeContentScripts(tab.id);
+        } catch (reason) {
+            failure = reason;
+        }
     }
 
     browser.webNavigation.onCreatedNavigationTarget.addListener(onCreatedNavigationTarget);
@@ -277,4 +288,6 @@ export async function start() {
     browser.tabs.onCreated.addListener(onTabCreated);
     browser.tabs.onUpdated.addListener(onTabUpdated);
     browser.tabs.onRemoved.addListener(onTabRemoved);
+
+    if ( failure !== undefined ) { throw failure; }
 }

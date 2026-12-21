@@ -173,6 +173,13 @@ import µb from './background.js';
 
 /******************************************************************************/
 
+// [uBlock-UXP] The user's settings or list selection were in storage, maybe,
+// but it gave no answer at startup. Upstream takes that for a first launch
+// and saves the default lists over the user's. Here defaults are for the
+// session only: of the lists, what uBO changes by itself isn't saved, nor the
+// engine made from them; what the user changes is.
+µb.settingsUnread = false;
+
 µb.loadUserSettings = async function() {
     const usDefault = this.userSettingsDefault;
 
@@ -180,6 +187,9 @@ import µb from './background.js';
         vAPI.storage.get(Object.assign(usDefault)),
         vAPI.adminStorage.get('userSettings'),
     ]);
+    if ( results[0] instanceof Object === false ) {
+        this.settingsUnread = true;
+    }
 
     const usUser = results[0] instanceof Object && results[0] ||
                    Object.assign(usDefault);
@@ -462,13 +472,18 @@ onBroadcast(msg => {
         return;
     }
 
+    if ( bin instanceof Object === false ) {
+        this.settingsUnread = true;
+    }
+
     // https://github.com/gorhill/uBlock/issues/747
     //   Select default filter lists if first-time launch.
     const lists = await io.metadata();
-    this.saveSelectedFilterLists(this.autoSelectRegionalFilterLists(lists));
+    this.saveSelectedFilterLists(this.autoSelectRegionalFilterLists(lists), false, true);
 };
 
-µb.saveSelectedFilterLists = function(newKeys, append = false) {
+// [uBlock-UXP] `auto`: uBO's own doing, not the user's, see µb.settingsUnread.
+µb.saveSelectedFilterLists = function(newKeys, append = false, auto = false) {
     const oldKeys = this.selectedFilterLists.slice();
     if ( append ) {
         newKeys = newKeys.concat(oldKeys);
@@ -482,6 +497,8 @@ onBroadcast(msg => {
     }
     newKeys = Array.from(newSet);
     this.selectedFilterLists = newKeys;
+    if ( auto && this.settingsUnread ) { return; }
+    this.settingsUnread = false;
     return vAPI.storage.set({ selectedFilterLists: newKeys });
 };
 
@@ -893,11 +910,13 @@ onBroadcast(msg => {
 
     if ( Array.from(importedListKeys).join('\n') !== this.userSettings.importedLists.join('\n') ) {
         this.userSettings.importedLists = Array.from(importedListKeys);
-        this.saveUserSettings();
+        if ( this.settingsUnread === false ) {
+            this.saveUserSettings();
+        }
     }
 
     if ( Array.from(selectedListset).join() !== this.selectedFilterLists.join() ) {
-        this.saveSelectedFilterLists(Array.from(selectedListset));
+        this.saveSelectedFilterLists(Array.from(selectedListset), false, true);
     }
 
     return newAvailableLists;
@@ -1338,6 +1357,7 @@ const compileOptions = details => ({
         vAPI.alarms.clear('createSelfie');
         createTimer.off();
         if ( µb.inMemoryFilters.length !== 0 ) { return; }
+        if ( µb.settingsUnread ) { return; }
         if ( Object.keys(µb.availableFilterLists).length === 0 ) { return; }
         await Promise.all([
             io.toCache('selfie/staticMain', {
@@ -1362,6 +1382,12 @@ const compileOptions = details => ({
         if ( selfie.availableFilterLists instanceof Object === false ) { return false; }
         if ( Object.keys(selfie.availableFilterLists).length === 0 ) { return false; }
         µb.availableFilterLists = selfie.availableFilterLists;
+        // [uBlock-UXP] The lists it was made from: the user's selection.
+        if ( µb.settingsUnread ) {
+            µb.selectedFilterLists = Object.entries(selfie.availableFilterLists)
+                .filter(([ , list ]) => list.off === false)
+                .map(([ listKey ]) => listKey);
+        }
         return true;
     };
 
@@ -1720,7 +1746,7 @@ const compileOptions = details => ({
                 details.entry.off === true &&
                 this.listMatchesEnvironment(details.entry)
             ) {
-                this.saveSelectedFilterLists([ details.assetKey ], true);
+                this.saveSelectedFilterLists([ details.assetKey ], true, true);
             }
         }
         return;
@@ -1757,7 +1783,7 @@ const compileOptions = details => ({
             selectedListModified = true;
         }
         if ( selectedListModified ) {
-            this.saveSelectedFilterLists(Array.from(selectedListset));
+            this.saveSelectedFilterLists(Array.from(selectedListset), false, true);
         }
         return;
     }
