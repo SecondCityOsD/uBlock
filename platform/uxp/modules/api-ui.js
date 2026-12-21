@@ -747,25 +747,33 @@ toolbar #${id} > .toolbarbutton-badge-stack > .toolbarbutton-icon {
     display: none !important;
 }
 /* The badge on the corner of the icon the button names (renderWindow()),
-   overhanging it as the toolkit's does at the top end: 6px out of the
-   icon's top or bottom, 8px out of its side. */
+   smaller than the toolkit's and inside the button: 2px out of the icon's
+   top or bottom, 3px out of its side. The toolkit's, 6px and 8px out, covers
+   part of the next button and is cut off where the toolbar is low, as Pale
+   Moon's status bar is. The margin on the opposite side is there so that a
+   badge wider than the icon does not make the button wider. */
 #${id}.badged-button {
     -moz-binding: url("${BUTTON_BINDING_URL}") !important;
 }
 #${id} .toolbarbutton-badge {
+    font-size: 9px !important;
     margin: 0 !important;
+    min-width: 0 !important;
+    padding: 0 2px !important;
 }
 #${id}[badgetop] .toolbarbutton-badge {
-    margin-top: -6px !important;
+    margin-top: -2px !important;
 }
 #${id}[badgebottom] .toolbarbutton-badge {
-    margin-bottom: -6px !important;
+    margin-bottom: -2px !important;
 }
 #${id}[badgeleft] .toolbarbutton-badge {
-    margin-left: -8px !important;
+    margin-left: -3px !important;
+    margin-right: -30px !important;
 }
 #${id}[badgeright] .toolbarbutton-badge {
-    margin-right: -8px !important;
+    margin-left: -30px !important;
+    margin-right: -3px !important;
 }`;
 
 const BrowserAction = class {

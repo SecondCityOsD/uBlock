@@ -1629,6 +1629,15 @@ const runUI = async function() {
         report.badgeFromAPI = (await callBackground(bgWindow, 'browserAction.getBadgeText', { tabId })).value;
         const pageStore = µb.pageStoreFromTabId(tabId);
         report.blockedOnPage = pageStore ? pageStore.counts.blocked.any : null;
+        // The badge stays in the button.
+        const badgeNode = win.document.getAnonymousElementByAttribute(button, 'class', 'toolbarbutton-badge');
+        if ( badgeNode !== null ) {
+            const inner = badgeNode.getBoundingClientRect();
+            const outer = button.getBoundingClientRect();
+            report.button.badgeInside = inner.width !== 0 &&
+                inner.left >= outer.left && inner.right <= outer.right &&
+                inner.top >= outer.top && inner.bottom <= outer.bottom;
+        }
         const navbar = win.document.getElementById('nav-bar');
         report.toolbarScreenshot = saveScreenshot(win, win, navbar.getBoundingClientRect(), 'toolbar.png');
 
@@ -1859,6 +1868,7 @@ const runUI = async function() {
     const pass = (ok, value) => ok ? 'PASS' : `FAIL: ${JSON.stringify(value)}`;
     const { button, popup } = report;
     checks.button = pass(button && /^nav-bar/.test(button.parent || ''), button && button.parent);
+    checks.badgeInsideButton = pass(button && button.badgeInside === true, button && button.badgeInside);
     checks.badge = pass(button && /^[1-9]\d*$/.test(button.badge) && button.badge === report.badgeFromAPI,
         button && [ button.badge, report.badgeFromAPI ]);
     checks.popup = pass(popup && popup.hostname === '127.0.0.1' && popup.width > 100 && popup.height > 100, popup);
