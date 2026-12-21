@@ -1962,12 +1962,33 @@ const runUI = async function() {
             id: button.id,
             parent: button.parentNode ? button.parentNode.id : null,
             label: button.getAttribute('label'),
+            tooltip: button.getAttribute('tooltiptext'),
             badge,
             icon: button.style.getPropertyValue('--ublock-uxp-icon'),
         };
         report.badgeFromAPI = (await callBackground(bgWindow, 'browserAction.getBadgeText', { tabId })).value;
         const pageStore = µb.pageStoreFromTabId(tabId);
         report.blockedOnPage = pageStore ? pageStore.counts.blocked.any : null;
+        // The count is in the tooltip, not in the button's name; "Disable
+        // tooltips" takes the tooltip away.
+        µb.changeUserSettings('tooltipsDisabled', true);
+        await sleep(200);
+        report.button.tooltipDisabled = button.hasAttribute('tooltiptext')
+            ? button.getAttribute('tooltiptext')
+            : 'none';
+        µb.changeUserSettings('tooltipsDisabled', false);
+        await sleep(200);
+        report.button.tooltipBack =
+            button.getAttribute('tooltiptext') === `uBlock Origin (${button.getAttribute('badge')})`;
+        // The badge stays in the button.
+        const badgeNode = win.document.getAnonymousElementByAttribute(button, 'class', 'toolbarbutton-badge');
+        if ( badgeNode !== null ) {
+            const inner = badgeNode.getBoundingClientRect();
+            const outer = button.getBoundingClientRect();
+            report.button.badgeInside = inner.width !== 0 &&
+                inner.left >= outer.left && inner.right <= outer.right &&
+                inner.top >= outer.top && inner.bottom <= outer.bottom;
+        }
         const navbar = win.document.getElementById('nav-bar');
         report.toolbarScreenshot = saveScreenshot(win, win, navbar.getBoundingClientRect(), 'toolbar.png');
 
@@ -2198,6 +2219,14 @@ const runUI = async function() {
     const pass = (ok, value) => ok ? 'PASS' : `FAIL: ${JSON.stringify(value)}`;
     const { button, popup } = report;
     checks.button = pass(button && /^nav-bar/.test(button.parent || ''), button && button.parent);
+    checks.buttonName = pass(button && button.label === 'uBlock Origin', button && button.label);
+    checks.tooltip = pass(
+        button && button.tooltip === `uBlock Origin (${button.badge})` &&
+            button.tooltipDisabled === 'none' &&
+            button.tooltipBack === true,
+        button && [ button.tooltip, button.tooltipDisabled, button.tooltipBack ]
+    );
+    checks.badgeInsideButton = pass(button && button.badgeInside === true, button && button.badgeInside);
     checks.badge = pass(button && /^[1-9]\d*$/.test(button.badge) && button.badge === report.badgeFromAPI,
         button && [ button.badge, report.badgeFromAPI ]);
     checks.popup = pass(popup && popup.hostname === '127.0.0.1' && popup.width > 100 && popup.height > 100, popup);

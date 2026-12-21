@@ -400,7 +400,8 @@ PopupView.EVENTS = [ 'DOMWindowClose', 'DOMContentLoaded', 'load', 'MozScrolledA
 // copies of the palette's buttons: ours keeps its icon properties (set on
 // the element, see BrowserAction.renderWindow()), but the browser window's
 // style sheet is not there to apply them, and Pale Moon's toolbar image
-// strip showed whole instead. The dialog gets a sheet of its own.
+// strip showed whole instead. The dialog gets a sheet of its own, without the
+// badge: a page's count means nothing there.
 
 const CUSTOMIZE_DIALOG_URL = 'chrome://global/content/customizeToolbar.xul';
 
@@ -419,6 +420,9 @@ const customizeDialogStyleOf = id => `
 #${id} .toolbarbutton-icon {
     width: 16px;
     height: 16px;
+}
+#${id} .toolbarbutton-badge {
+    display: none !important;
 }`;
 
 const PaleMoonButton = class {
@@ -747,25 +751,33 @@ toolbar #${id} > .toolbarbutton-badge-stack > .toolbarbutton-icon {
     display: none !important;
 }
 /* The badge on the corner of the icon the button names (renderWindow()),
-   overhanging it as the toolkit's does at the top end: 6px out of the
-   icon's top or bottom, 8px out of its side. */
+   smaller than the toolkit's and inside the button: 2px out of the icon's
+   top or bottom, 3px out of its side. The toolkit's, 6px and 8px out, covers
+   part of the next button and is cut off where the toolbar is low, as Pale
+   Moon's status bar is. The margin on the opposite side is there so that a
+   badge wider than the icon does not make the button wider. */
 #${id}.badged-button {
     -moz-binding: url("${BUTTON_BINDING_URL}") !important;
 }
 #${id} .toolbarbutton-badge {
+    font-size: 9px !important;
     margin: 0 !important;
+    min-width: 0 !important;
+    padding: 0 2px !important;
 }
 #${id}[badgetop] .toolbarbutton-badge {
-    margin-top: -6px !important;
+    margin-top: -2px !important;
 }
 #${id}[badgebottom] .toolbarbutton-badge {
-    margin-bottom: -6px !important;
+    margin-bottom: -2px !important;
 }
 #${id}[badgeleft] .toolbarbutton-badge {
-    margin-left: -8px !important;
+    margin-left: -3px !important;
+    margin-right: -30px !important;
 }
 #${id}[badgeright] .toolbarbutton-badge {
-    margin-right: -8px !important;
+    margin-left: -30px !important;
+    margin-right: -3px !important;
 }`;
 
 const BrowserAction = class {
@@ -792,6 +804,8 @@ const BrowserAction = class {
         this.tabValues = new Map();
         // The badge's corner, the same for every tab.
         this.badgePosition = BADGE_POSITION_DEFAULT;
+        // Whether the button has a tooltip, the same for every tab.
+        this.tooltipVisible = true;
         this.onClicked = new EventManager('browserAction.onClicked');
         this.host = CustomizableUI !== null
             ? new BasiliskButton(this)
@@ -834,12 +848,18 @@ const BrowserAction = class {
         return values !== undefined ? Object.assign({}, this.defaults, values) : this.defaults;
     }
 
-    // The button shows the state of the window's selected tab.
+    // The button shows the state of the window's selected tab. Its label is
+    // the extension's own title: the tab's, which uBO ends with the page's
+    // count, would show under the icon ("Icons and Text") and in Customize.
     renderWindow(win, node = this.host.nodeIn(win)) {
         if ( node === null || !win.gBrowser ) { return; }
         const state = this.stateOf(this.selectedTabIdOf(win));
-        node.setAttribute('label', state.title);
-        node.setAttribute('tooltiptext', state.title);
+        node.setAttribute('label', this.manifestDefaults.title);
+        if ( this.tooltipVisible ) {
+            node.setAttribute('tooltiptext', state.title);
+        } else {
+            node.removeAttribute('tooltiptext');
+        }
         node.setAttribute('badge', state.badgeText);
         if ( state.enabled ) {
             node.removeAttribute('disabled');
@@ -868,6 +888,14 @@ const BrowserAction = class {
             throw new ExtensionError(`Invalid badge position: ${position}`);
         }
         this.badgePosition = position;
+        this.refresh();
+    }
+
+    setTooltipVisible(visible) {
+        if ( typeof visible !== 'boolean' ) {
+            throw new ExtensionError(`Invalid tooltip visibility: ${visible}`);
+        }
+        this.tooltipVisible = visible;
         this.refresh();
     }
 
@@ -999,6 +1027,11 @@ const BrowserAction = class {
                 this.setBadgePosition(checked(details).position);
             }),
             getBadgePosition: apiAsync(( ) => this.badgePosition),
+            // Not Firefox's either: whether the button has a tooltip, its
+            // title, for every tab ({ visible: true or false }).
+            setTooltipVisible: apiAsync((context, details) => {
+                this.setTooltipVisible(checked(details).visible);
+            }),
             enable: enabler(true),
             disable: enabler(false),
             isEnabled: getter('enabled'),

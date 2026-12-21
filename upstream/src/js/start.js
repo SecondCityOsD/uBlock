@@ -166,8 +166,9 @@ function onUserSettingsReady(fetched) {
 
     fromFetch(µb.userSettings, fetched);
 
-    // [uBlock-UXP] Where the toolbar icon's badge sits.
+    // [uBlock-UXP] Where the toolbar icon's badge sits, and its tooltip.
     µb.applyIconBadgePosition();
+    µb.applyToolbarTooltip();
 
     if ( µb.privacySettingsSupported ) {
         vAPI.browserSettings.set({
