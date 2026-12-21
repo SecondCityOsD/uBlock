@@ -76,14 +76,7 @@ function topFrameRulesMatcher(rules) {
         } catch {
         }
     }
-    const hostname = topurl.hostname;
-    let pos = 0;
-    do {
-        const value = rules.get(hostname.slice(pos));
-        if ( typeof value === 'boolean' ) { return value; }
-        pos = hostname.indexOf('.', pos) + 1;
-    } while ( pos !== 0 );
-    return rules.get('*') === true;
+    return rules.has(topurl.hostname);
 }
 
 function initCommChannel(name) {
@@ -98,7 +91,8 @@ function initCommChannel(name) {
                 bcSecret.postMessage('iamready!');
                 break;
             case 'object':
-                if ( self.vAPI && self.vAPI.messaging ) {
+                if ( msg.what !== 'messageToLogger') { break; }
+                if ( self.vAPI?.messaging ) {
                     self.vAPI.messaging.send('contentscript', msg);
                 } else {
                     console.log(`[uBO][${msg.type}]${msg.text}`);
@@ -139,8 +133,6 @@ function assembleMainWorldWrapper(mainCode, options) {
 export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
     constructor() {
         super();
-        this.warOrigin = vAPI.getURL('/web_accessible_resources');
-        this.warSecret = vAPI.warSecret.long();
         this.isDevBuild = undefined;
         this.logLevel = 1;
     }
@@ -155,7 +147,6 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
 
     reset() {
         super.reset();
-        this.warSecret = vAPI.warSecret.long(this.warSecret);
         scripting.reset();
         makeScriptlets.resetAll();
     }
@@ -192,8 +183,6 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
         // [uBlock-UXP] Or those chosen for a document (uxp-scriptlets.js).
         const map = options.scriptlets ??
             this.scriptletDB.retrieveOne(hostname, domain);
-        // [uBlock-UXP] reset() keeps the functions of all scriptlets used so
-        // far, and the code of each document came with them.
         makeScriptlets.resetFramework();
         for ( const [ rawargs, details ] of map ) {
             details.args = JSON.parse(rawargs);
@@ -255,14 +244,16 @@ export class ScriptletFilteringEngineEx extends ScriptletFilteringEngine {
             JSON.stringify(Array.from(trustedSiteMatcher.data).filter(a => a[0] !== '#')),
             ')) ) { return; }',
         ];
-        const topFrameRules = sessionFirewall.export1stPartyRules().filter(a =>
-            a[1] !== 'behind-the-scene'
-        );
-        if ( topFrameRules?.length ) {
-            earlyBailoutCode.push(
-                topFrameRulesMatcher.toString(),
-                `if ( topFrameRulesMatcher(new Map(${JSON.stringify(topFrameRules)})) ) { return; }`,
+        if ( µb.userSettings.advancedUserEnabled ) {
+            const topFrameRules = sessionFirewall.export1stPartyRules().filter(a =>
+                a[1] !== 'behind-the-scene'
             );
+            if ( topFrameRules?.length ) {
+                earlyBailoutCode.push(
+                    topFrameRulesMatcher.toString(),
+                    `if ( topFrameRulesMatcher(new Set(${JSON.stringify(topFrameRules)})) ) { return; }`,
+                );
+            }
         }
         out.earlyBailoutCode = earlyBailoutCode.join('\n');
         return out;

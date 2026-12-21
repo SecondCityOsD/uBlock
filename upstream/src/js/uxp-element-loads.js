@@ -51,6 +51,7 @@
 // loads the modules, wasn't pinned down). broadcast.js, which imports none
 // of uBO's own state, is fine.
 
+import * as frameManager from './vapi-contexts.js';
 import { onBroadcast } from './broadcast.js';
 
 // The layer keeps a document's answers, by URL, and asks once per load (see
@@ -74,10 +75,8 @@ const forgetOnFilteringChange = ( ) => {
 const pageStoreOf = (µb, tabId) => {
     const pageStore = µb.pageStoreFromTabId(tabId);
     if ( pageStore !== null ) { return pageStore; }
-    const tabContext = µb.tabContextManager.mustLookup(tabId);
-    if ( tabContext.tabId < 0 ) { return null; }
-    vAPI.tabs.onNavigation({ tabId, frameId: 0, url: tabContext.rawURL });
-    return µb.pageStoreFromTabId(tabId);
+    if ( Boolean(frameManager.getTopURL(tabId)) === false ) { return null; }
+    return µb.bindTabToPageStore(tabId, 'beforeRequest');
 };
 
 export const elementLoadListener = µb => {

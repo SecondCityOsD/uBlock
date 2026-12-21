@@ -780,7 +780,15 @@ const whenUBOReady = async function() {
         return µb && µb.readyToFilter === true &&
             µb.supportStats.allReadyAfter !== '?' ? µb : null;
     }, 180000, 'uBO to report "all ready"');
-    return { ext, bgWindow, µb };
+    const page = Cu.waiveXrays(bgWindow);
+    if ( page.uxpInternals === undefined ) {
+        const script = bgWindow.document.createElement('script');
+        script.type = 'module';
+        script.src = ext.getURL('uxp-debug/internals.js');
+        bgWindow.document.head.append(script);
+        await waitFor(( ) => page.uxpInternals, 10000, 'uxp-debug/internals.js');
+    }
+    return { ext, bgWindow, µb, frameManager: page.uxpInternals.frameManager };
 };
 
 const runBoot = async function() {
@@ -832,7 +840,6 @@ const runBoot = async function() {
         readyToFilter: report.readyToFilter,
         scriptRunTimeAfterBoot: report.scriptRunTimeAfterBoot,
         backgroundRestarts: lines.filter(l => l.text.includes('was stopped; restarting it')).length,
-        wasm: lines.some(l => l.text.includes('WASM modules ready')) ? 'enabled' : 'not enabled',
         // On a relaunch (--keep-profile), uBO's saved engine, not a rebuild.
         engine: lines.some(l => l.text.includes('Loaded filtering engine from selfie'))
             ? 'loaded from its selfie'
@@ -1049,7 +1056,7 @@ const runNetwork = async function() {
         const tab = win.gBrowser.addTab(`http://127.0.0.1:${server.port}/page.html`, {});
         win.gBrowser.selectedTab = tab;
         const openedAt = Date.now();
-        const { ext, µb } = await whenUBOReady();
+        const { ext, µb, frameManager } = await whenUBOReady();
         report.uboReadyAfterPageOpened = `${Date.now() - openedAt} ms`;
         const doc = await waitFor(( ) => {
             const d = tab.linkedBrowser.contentDocument;
@@ -1063,8 +1070,7 @@ const runNetwork = async function() {
             : null;
         await sleep(3000);
         const tabId = ext.tabTracker.getId(tab.linkedBrowser);
-        const tabContext = µb.tabContextManager.lookup(tabId);
-        report.tabAttribution = `tab ${tabId}: uBO's context URL ${tabContext ? tabContext.rawURL : 'none'}`;
+        report.tabAttribution = `tab ${tabId}: uBO's context URL ${frameManager.getTopURL(tabId) || 'none'}`;
         const pageStore = µb.pageStoreFromTabId(tabId);
         report.pageStoreCounts = pageStore ? plain(pageStore.counts) : null;
         // The same page once more, now that uBO is there. (The profile is
@@ -1407,14 +1413,10 @@ const LOGGER_EXPECTED = {
 const checkLoggerOpen = async function(bgWindow, ext, port) {
     const page = Cu.waiveXrays(bgWindow);
     const { listeners } = page.vAPI.messaging;
-    const ask = (channel, msg) => new Promise(resolve => {
-        sleep(5000).then(( ) => { resolve(null); });
-        listeners.get(channel).fn(
-            Cu.cloneInto(msg, page),
-            Cu.cloneInto({ privileged: true }, page),
-            Cu.exportFunction(r => { resolve(plain(r)); }, page)
-        );
-    });
+    const ask = async (channel, msg) => plain(await listeners.get(channel).fn(
+        Cu.cloneInto(msg, page),
+        Cu.cloneInto({}, page)
+    ));
     // Reading empties the logger's buffer: what each read gives is kept.
     const ownerId = 271828;
     const logged = new Set();
@@ -1432,14 +1434,14 @@ const checkLoggerOpen = async function(bgWindow, ext, port) {
     const handler = listeners.get('contentscript');
     const handle = handler.fn;
     let surveys = 0;
-    handler.fn = Cu.exportFunction((msg, sender, callback) => {
+    handler.fn = Cu.exportFunction((msg, sender) => {
         if (
             msg.what === 'retrieveGenericCosmeticSelectors' &&
             msg.dontInject === true && sender.tabId === tabId
         ) {
             surveys += 1;
         }
-        return handle(msg, sender, callback);
+        return handle(msg, sender);
     }, page);
     const out = {};
     let tab;
@@ -1739,7 +1741,7 @@ const runCosmetic = async function() {
     const server = new TestServer(cosmeticRoutes);
     server.start();
     try {
-        const { ext, bgWindow, µb } = await whenUBOReady();
+        const { ext, bgWindow, µb, frameManager } = await whenUBOReady();
         // Navigation events of the test tab, as uBO receives them.
         report.navigation = [];
         const recorder = {
@@ -1802,9 +1804,9 @@ const runCosmetic = async function() {
         report.contentScripts = contentScriptStates(ext);
         const tabId = ext.tabTracker.getId(page.tab.linkedBrowser);
         // The frames uBO knows of in the tab: it filters only those.
-        const pageStore = µb.pageStoreFromTabId(tabId);
-        report.uboFrames = pageStore
-            ? Array.from(pageStore.frames, ([ frameId, frame ]) => `${frameId}: ${frame.rawURL}`)
+        const tabData = frameManager.tabDict.get(tabId);
+        report.uboFrames = tabData
+            ? Array.from(tabData.frameDict, ([ frameId, frame ]) => `${frameId}: ${frame.url}`)
             : null;
         report.api = await checkContentAPIs(bgWindow, tabId, doc);
         page.close();
@@ -2612,10 +2614,10 @@ const runFiltering = async function() {
                 redirect: data.redirect,
                 header: data.header,
             });
-            const secret = Cu.waiveXrays(bgWindow).vAPI.warSecret.short();
             report.webAccessible = {
-                withSecret: await pageLoadsImage(page.doc, ext.getURL(`web_accessible_resources/1x1.gif?secret=${secret}`)),
-                withoutSecret: await pageLoadsImage(page.doc, ext.getURL('web_accessible_resources/1x1.gif')),
+                webAccessible: await pageLoadsImage(page.doc,
+                    `${Cu.waiveXrays(bgWindow).vAPI.net.getWarURL('1x1.gif')}`
+                ),
                 notWebAccessible: await pageLoadsImage(page.doc, ext.getURL('img/icon_16.png')),
             };
             // The page's own requests, with and without the header.
@@ -2838,7 +2840,7 @@ const runFiltering = async function() {
     checks.redirect = pass(page.redirect === 'loaded' && page.redirectedScriptRan === false && served('/redirect.js') === false,
         [ page.redirect, page.redirectedScriptRan, served('/redirect.js') ]);
     const war = report.webAccessible || {};
-    checks.webAccessible = pass(war.withSecret === 'loaded' && war.withoutSecret === 'error' && war.notWebAccessible === 'error', war);
+    checks.webAccessible = pass(war.webAccessible === 'loaded' && war.notWebAccessible === 'error', war);
     checks.header = pass(page.header === 'error' && page.headerScriptRan === false, [ page.header, page.headerScriptRan ]);
     const requestHeader = report.requestHeader || {};
     checks.requestHeader = pass(requestHeader.matching === 'error' && requestHeader.redirected === 'error' &&
@@ -2983,7 +2985,7 @@ const runGuards = async function() {
     const server = new TestServer(guardsRoutes);
     server.start();
     const urlOf = (host, path) => `http://${host}:${server.port}${path}`;
-    const { ext, bgWindow, µb } = await whenUBOReady();
+    const { ext, bgWindow, µb, frameManager } = await whenUBOReady();
     const win = Services.wm.getMostRecentWindow('navigator:browser');
     const isOwn = url => url.startsWith(ext.origin);
     const pageOf = doc => Cu.waiveXrays(doc.defaultView);
@@ -3179,8 +3181,8 @@ const runGuards = async function() {
         selectedBrowser.loadURI(url);
         await sleep(2500);
         onCommitted.removeListener(listener);
-        const context = µb.tabContextManager.lookup(ext.tabTracker.getId(selectedBrowser));
-        const seen = { commits: committed.filter(u => u === url).length, uboURL: context && context.rawURL };
+        const uboURL = frameManager.getTopURL(ext.tabTracker.getId(selectedBrowser));
+        const seen = { commits: committed.filter(u => u === url).length, uboURL };
         newWindow.close();
         return { ok: seen.commits === 1 && seen.uboURL === url, ...seen };
     });

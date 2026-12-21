@@ -40,26 +40,13 @@ const strict = (name, target) => new Proxy(target, {
 // What the modules use as they load: CosmeticFilteringEngine and
 // StaticExtFilteringHostnameDB create timers, which reset() cancels (a
 // timer is started only once filters are loaded, which never happens
-// here), ScriptletFilteringEngineEx makes a URL. redirect-engine.js and
-// static-net-filtering.js have stand-ins of their own for when there is no
-// vAPI, which they get here: a function making redirect secrets (only
-// called to redirect), and a store that forgets the tries' size hints
-// (the page keeps its own).
+// here).
 globalThis.vAPI = strict('vAPI', {
     defer: strict('vAPI.defer', {
         create: ( ) => strict('vAPI.defer timer', {
             off( ) {},
             ongoing: ( ) => false,
         }),
-    }),
-    getURL: path => path,
-    localStorage: {
-        getItem( ) { return null; },
-        setItem( ) {},
-        removeItem( ) {},
-    },
-    warSecret: strict('vAPI.warSecret', {
-        short: ( ) => '',
     }),
 });
 

@@ -47,6 +47,8 @@ const upstreamRules = {
     'no-empty': 'off',
     'sort-imports': 'error',
     strict: 'error',
+    semi: [ 'error', 'always' ],
+    'no-extra-semi': 'error',
 };
 
 // What every privileged script of Gecko gets. Anything else is either
@@ -95,7 +97,7 @@ export default [
     // whole (upstream's are modules, strict by definition).
     {
         files: [ 'platform/uxp/**/*.js', 'platform/uxp/**/*.jsm' ],
-        ignores: [ 'platform/uxp/engine/**' ],
+        ignores: [ 'platform/uxp/engine/**', 'platform/uxp/debug/internals.js' ],
         languageOptions: {
             sourceType: 'script',
             globals: chromeGlobals,
@@ -117,11 +119,18 @@ export default [
         },
     },
     // Code that runs as part of uBO's own: modules bundled with uBO's into
-    // the package (tools/make-uxp.mjs). worker.js runs in a worker.
+    // the package (tools/make-uxp.mjs), and the test harness's in uBO's
+    // background page. worker.js runs in a worker.
     {
-        files: [ 'platform/uxp/engine/**/*.js' ],
+        files: [ 'platform/uxp/engine/**/*.js', 'platform/uxp/debug/internals.js' ],
         languageOptions: {
             sourceType: 'module',
+        },
+    },
+    {
+        files: [ 'platform/uxp/debug/internals.js' ],
+        languageOptions: {
+            globals: globals.browser,
         },
     },
     {
@@ -146,6 +155,9 @@ export default [
         },
         rules: {
             'no-redeclare': [ 'error', { builtinGlobals: false } ],
+            // New in 1.78: uBO's own files don't all follow them yet.
+            semi: 'off',
+            'no-extra-semi': 'off',
         },
     },
     // Build and test tools, run by Node.

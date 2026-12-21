@@ -65,9 +65,9 @@
 
 import { logger, µb } from './worker-env.js';
 import { CompiledListReader } from './js/static-filtering-io.js';
+import { StaticNetFilteringEngine } from './js/static-net-filtering.js';
 import { compileFilterList } from './js/static-filtering-compiler.js';
 import { redirectEngine } from './js/redirect-engine.js';
-import staticNetFilteringEngine from './js/static-net-filtering.js';
 
 // As platform/uxp/engine/client.js's.
 const SLICE_LENGTH = 1 << 20;
@@ -101,9 +101,9 @@ const compile = function(text, { options, hiddenSettings, redirectAliases }) {
 // uBO's loadFilterLists(), the network engine's part: each list loaded in
 // turn (its counts are what the list contributed), then frozen. toSelfie()
 // also optimizes, so the page's own selfie save costs little afterwards.
-const buildNetworkEngine = function(lists) {
-    const snfe = staticNetFilteringEngine;
-    snfe.reset();
+const buildNetworkEngine = async function(lists) {
+    const snfe = new StaticNetFilteringEngine();
+    await snfe.init();
     const counts = {};
     for ( const { key, compiled } of lists ) {
         const accepted = snfe.acceptedCount;
@@ -114,7 +114,7 @@ const buildNetworkEngine = function(lists) {
         counts[key] = [ snfe.acceptedCount - accepted, snfe.discardedCount - discarded ];
     }
     snfe.freeze();
-    return { selfie: snfe.toSelfie(), counts };
+    return { selfie: await snfe.toSelfie(), counts };
 };
 
 // The texts' slices, by key, in the order the texts came.
@@ -190,6 +190,10 @@ const store = async function({ dbName, storeName, entries }) {
     });
 };
 
+const onError = function(key, ex) {
+    self.postMessage({ what: 'error', key, message: `${ex}\n${ex && ex.stack || ''}` });
+};
+
 let built = false;
 
 self.onmessage = ev => {
@@ -215,9 +219,7 @@ self.onmessage = ev => {
         case 'store': {
             store(ev.data).then(ok => {
                 self.postMessage({ what: 'stored', key, ok });
-            }, reason => {
-                self.postMessage({ what: 'error', key, message: String(reason) });
-            });
+            }).catch(reason => { onError(key, reason); });
             break;
         }
         case 'buildNetworkEngine': {
@@ -227,14 +229,15 @@ self.onmessage = ev => {
             }));
             slices.clear();
             built = true;
-            const { selfie, counts } = buildNetworkEngine(lists);
-            self.postMessage({ what: 'networkEngine', selfie, counts }, Array.from(buffersOf(selfie)));
+            buildNetworkEngine(lists).then(({ selfie, counts }) => {
+                self.postMessage({ what: 'networkEngine', selfie, counts }, Array.from(buffersOf(selfie)));
+            }).catch(reason => { onError(key, reason); });
             break;
         }
         default:
             throw new Error(`unknown request: ${what}`);
         }
     } catch (ex) {
-        self.postMessage({ what: 'error', key, message: String(ex && ex.stack || ex) });
+        onError(key, ex);
     }
 };

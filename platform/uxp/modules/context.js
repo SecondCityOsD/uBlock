@@ -437,26 +437,16 @@ const makeObject = function(context, tree) {
 // objects only.
 const installPolyfills = function(context) {
     const page = context.waived;
-    const wasm = page.WebAssembly;
-    if ( wasm === undefined ) { return; }
-    const arrayBufferOf = source => page.Promise.resolve(source).then(
-        context.exportFunction(response => Cu.waiveXrays(response).arrayBuffer())
-    );
-    // start.js: fetch(...).then(WebAssembly.compileStreaming)
-    if ( typeof wasm.compileStreaming !== 'function' ) {
-        wasm.compileStreaming = context.exportFunction(source =>
-            arrayBufferOf(source).then(
-                context.exportFunction(buffer => wasm.compile(buffer))
-            ), wasm
-        );
-    }
-    // lib/lz4
-    if ( typeof wasm.instantiateStreaming !== 'function' ) {
-        wasm.instantiateStreaming = context.exportFunction((source, imports) =>
-            arrayBufferOf(source).then(
-                context.exportFunction(buffer => wasm.instantiate(buffer, imports))
-            ), wasm
-        );
+    // storage.js, assets.js, vapi-background-ext.js (1.78)
+    if ( typeof page.Promise.withResolvers !== 'function' ) {
+        page.Promise.withResolvers = context.exportFunction(( ) => {
+            const out = context.createObject();
+            out.promise = new page.Promise(context.exportFunction((resolve, reject) => {
+                out.resolve = resolve;
+                out.reject = reject;
+            }));
+            return out;
+        }, page.Promise);
     }
 };
 

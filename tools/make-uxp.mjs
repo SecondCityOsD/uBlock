@@ -137,7 +137,7 @@ const ASSETS_CACHE = path.join(DIST, 'uAssets-cache');
 // imported over this commit, on a branch of its own (upstream/ replaced by
 // `git -c core.autocrlf=false archive` of the release's tag, without its
 // submodules), merged, and becomes the new PRISTINE_COMMIT.
-const PRISTINE_COMMIT = '6792df2f1970752d2bd3c992656bf486d6446573';
+const PRISTINE_COMMIT = '275e6ec2b4e739252dfa2dbf8b40679859649427';
 const CHANGE_MARK = '[uBlock-UXP]';
 
 /******************************************************************************/
@@ -200,10 +200,16 @@ const assembleUpstream = (des, upstream) => {
     copyDir(path.join(src, 'css'), path.join(des, 'css'));
     copyDir(path.join(src, 'img'), path.join(des, 'img'));
     copyMatching(path.join(src, 'js'), /\.js$/, path.join(des, 'js'));
-    for ( const dir of [ 'resources', 'codemirror', 'scriptlets', 'wasm' ] ) {
+    for ( const dir of [ 'resources', 'codemirror', 'scriptlets' ] ) {
         copyDir(path.join(src, 'js', dir), path.join(des, 'js', dir));
     }
     copyDir(path.join(src, 'lib'), path.join(des, 'lib'));
+    // uBO dropped its WASM support in 1.78, but its package still has the
+    // libraries' WASM files.
+    fs.rmSync(path.join(des, 'lib', 'publicsuffixlist', 'wasm'), { recursive: true });
+    for ( const name of [ 'lz4-block-codec-wasm.js', 'lz4-block-codec.wasm', 'lz4-block-codec.wat' ] ) {
+        fs.rmSync(path.join(des, 'lib', 'lz4', name));
+    }
     copyDir(path.join(src, 'web_accessible_resources'), path.join(des, 'web_accessible_resources'));
     copyDir(path.join(src, '_locales'), path.join(des, '_locales'));
     copyMatching(src, /\.html$/, des);

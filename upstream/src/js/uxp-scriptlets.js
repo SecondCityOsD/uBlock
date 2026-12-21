@@ -172,24 +172,17 @@ const DocumentScriptlets = class {
 
     // As isTrustedContext() and topFrameRulesMatcher() in the code uBO puts
     // before its scriptlets (scriptlet-filtering.js): none in documents of a
-    // trusted site's page, nor of a page whose site has a first-party allow
-    // rule.
+    // trusted site's page, nor, for advanced users, of a page whose own site
+    // has a first-party allow rule.
     bailsOut(href) {
         const hostname = hostnameFromURI(href);
         const trusted = µb.trustedSites.getMatcher();
         if ( trusted.match(trusted.data, href, hostname) ) { return true; }
+        if ( µb.userSettings.advancedUserEnabled !== true ) { return false; }
         if ( this.firstPartyRules === null ) {
-            this.firstPartyRules = new Map(sessionFirewall.export1stPartyRules());
+            this.firstPartyRules = new Set(sessionFirewall.export1stPartyRules());
         }
-        const rules = this.firstPartyRules;
-        if ( rules.size === 0 ) { return false; }
-        let pos = 0;
-        do {
-            const value = rules.get(hostname.slice(pos));
-            if ( typeof value === 'boolean' ) { return value; }
-            pos = hostname.indexOf('.', pos) + 1;
-        } while ( pos !== 0 );
-        return rules.get('*') === true;
+        return this.firstPartyRules.has(hostname);
     }
 
     // The scriptlets the page would run, as scriptlet.template.js picks them
