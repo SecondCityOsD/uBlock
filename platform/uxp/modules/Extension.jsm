@@ -236,6 +236,19 @@ const whenHiddenWindowReady = async function(isCancelled) {
     }
 };
 
+// The browser sets up its cryptography at the first use of it. From a worker,
+// that aborts the browser: nsNSSComponent.cpp has
+// MOZ_RELEASE_ASSERT(NS_IsMainThread()). uBO's checksums (crypto.subtle) in the
+// port's engine worker can be the first use, where there is little to compile:
+// Basilisk then quit at every launch. Set up here first, on the main thread.
+const setUpCryptography = function() {
+    try {
+        Cc['@mozilla.org/psm;1'].getService(Ci.nsISupports);
+    } catch (ex) {
+        Cu.reportError(ex);
+    }
+};
+
 /******************************************************************************/
 
 // `var`: shared with the scripts loaded above.
@@ -702,6 +715,7 @@ const BackgroundPage = class {
     async start() {
         const ready = await whenHiddenWindowReady(( ) => this.stopped);
         if ( ready === false ) { return; }
+        setUpCryptography();
         this.windowless = appShell.createWindowlessBrowser(true);
         await this.loadHostDocument();
         if ( this.stopped ) { return; }
