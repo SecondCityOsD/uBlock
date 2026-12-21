@@ -293,120 +293,171 @@ function createDefaultProps() {
 
 /******************************************************************************/
 
-µb.isReadyPromise = (async function start() {
+// [uBlock-UXP] A step of the startup which fails doesn't keep the next ones
+// from running, nor does one which never answers where `maxWait` (seconds) is
+// given. Upstream they do, and web pages are held until nearly the last step:
+// one which failed after the filters were loaded left a browser which loads
+// no page. The step's name goes to the console, and to the support
+// information.
+
+function onStartupError(name, reason) {
+    console.error(`uBO startup: ${name}:`, reason);
+    µb.supportStats.startupErrors ??= {};
+    µb.supportStats.startupErrors[name] = `${reason}`;
+}
+
+async function startupStep(name, fn, maxWait = 0) {
+    let timer;
+    try {
+        const promises = [ fn() ];
+        if ( maxWait !== 0 ) {
+            promises.push(new Promise((resolve, reject) => {
+                timer = self.setTimeout(( ) => {
+                    reject(new Error(`No answer after ${maxWait} s`));
+                }, maxWait * 1000);
+            }));
+        }
+        return await Promise.race(promises);
+    } catch (ex) {
+        onStartupError(name, ex);
+    } finally {
+        self.clearTimeout(timer);
+    }
+}
+
+/******************************************************************************/
+
+async function start(onFiltersReady) {
     µb.staticNetFilteringEngine = new StaticNetFilteringEngine();
 
-    try {
-        ubolog(`Start sequence of loading storage-based data ${Date.now()-vAPI.T0} ms after launch`);
+    ubolog(`Start sequence of loading storage-based data ${Date.now()-vAPI.T0} ms after launch`);
 
-        // https://github.com/gorhill/uBlock/issues/531
-        await µb.restoreAdminSettings();
-        ubolog(`Admin settings ready ${Date.now()-vAPI.T0} ms after launch`);
+    // https://github.com/gorhill/uBlock/issues/531
+    await startupStep('admin settings', ( ) => µb.restoreAdminSettings());
+    ubolog(`Admin settings ready ${Date.now()-vAPI.T0} ms after launch`);
 
+    await startupStep('advanced settings', async ( ) => {
         await µb.loadHiddenSettings();
         onHiddenSettingsReady();
-        ubolog(`Hidden settings ready ${Date.now()-vAPI.T0} ms after launch`);
+    });
+    ubolog(`Hidden settings ready ${Date.now()-vAPI.T0} ms after launch`);
 
-        const adminExtra = await vAPI.adminStorage.get('toAdd');
-        ubolog(`Extra admin settings ready ${Date.now()-vAPI.T0} ms after launch`);
+    const adminExtra = await startupStep('extra admin settings', ( ) =>
+        vAPI.adminStorage.get('toAdd')
+    );
+    ubolog(`Extra admin settings ready ${Date.now()-vAPI.T0} ms after launch`);
 
-        // Maybe override default cache storage
+    // Maybe override default cache storage
+    await startupStep('cache storage', async ( ) => {
         µb.supportStats.cacheBackend = await cacheStorage.select(
             µb.hiddenSettings.cacheStorageAPI
         );
-        ubolog(`Backend storage for cache will be ${µb.supportStats.cacheBackend}`);
+    });
+    ubolog(`Backend storage for cache will be ${µb.supportStats.cacheBackend}`);
 
-        await vAPI.storage.get(createDefaultProps()).then(async fetched => {
-            ubolog(`Version ready ${Date.now()-vAPI.T0} ms after launch`);
-            onVersionReady(fetched.version);
-            return fetched;
-        }).then(fetched => {
-            ubolog(`First fetch ready ${Date.now()-vAPI.T0} ms after launch`);
-            onFirstFetchReady(fetched, adminExtra);
-        });
+    // [uBlock-UXP] vAPI.storage answers `undefined` when it can't be read: no
+    // version then, and the default rules, see onFirstFetchReady().
+    const fetched = await startupStep('saved rules', async ( ) => {
+        const bin = await vAPI.storage.get(createDefaultProps());
+        if ( bin instanceof Object ) { return bin; }
+        throw new Error('Could not be read, default ones used');
+    });
+    if ( fetched !== undefined ) {
+        await startupStep('version', ( ) => onVersionReady(fetched.version));
+    }
+    ubolog(`Version ready ${Date.now()-vAPI.T0} ms after launch`);
+    await startupStep('rules', ( ) => onFirstFetchReady(fetched, adminExtra));
+    ubolog(`First fetch ready ${Date.now()-vAPI.T0} ms after launch`);
 
-        await Promise.all([
-            µb.loadSelectedFilterLists().then(( ) => {
-                ubolog(`List selection ready ${Date.now()-vAPI.T0} ms after launch`);
-            }),
-            µb.loadUserSettings().then(fetched => {
-                ubolog(`User settings ready ${Date.now()-vAPI.T0} ms after launch`);
-                onUserSettingsReady(fetched);
-            }),
-            µb.loadPublicSuffixList().then(( ) => {
-                ubolog(`PSL ready ${Date.now()-vAPI.T0} ms after launch`);
-            }),
-            cacheStorage.get({ compiledMagic: 0, selfieMagic: 0 }).then(bin => {
-                ubolog(`Cache magic numbers ready ${Date.now()-vAPI.T0} ms after launch`);
-                onCacheSettingsReady(bin);
-            }),
-            µb.loadLocalSettings(),
-        ]);
+    await Promise.all([
+        startupStep('list selection', async ( ) => {
+            await µb.loadSelectedFilterLists();
+            ubolog(`List selection ready ${Date.now()-vAPI.T0} ms after launch`);
+        }),
+        startupStep('user settings', async ( ) => {
+            const fetched = await µb.loadUserSettings();
+            ubolog(`User settings ready ${Date.now()-vAPI.T0} ms after launch`);
+            onUserSettingsReady(fetched);
+        }),
+        startupStep('public suffix list', async ( ) => {
+            await µb.loadPublicSuffixList();
+            ubolog(`PSL ready ${Date.now()-vAPI.T0} ms after launch`);
+        }),
+        startupStep('cache format', async ( ) => {
+            const bin = await cacheStorage.get({ compiledMagic: 0, selfieMagic: 0 });
+            ubolog(`Cache magic numbers ready ${Date.now()-vAPI.T0} ms after launch`);
+            onCacheSettingsReady(bin);
+        }),
+        startupStep('local settings', ( ) => µb.loadLocalSettings()),
+    ]);
+    if ( µb.settingsUnread ) {
+        onStartupError('saved settings', 'Could not be read, default ones used');
+    }
 
-        // https://github.com/uBlockOrigin/uBlock-issues/issues/1547
-        if ( lastVersionInt === 0 && vAPI.webextFlavor.soup.has('chromium') ) {
-            vAPI.app.restart();
-            return;
-        }
-    } catch (ex) {
-        console.trace(ex);
+    // https://github.com/uBlockOrigin/uBlock-issues/issues/1547
+    if ( lastVersionInt === 0 && vAPI.webextFlavor.soup.has('chromium') ) {
+        vAPI.app.restart();
+        return;
     }
 
     // https://github.com/uBlockOrigin/uBlock-issues/issues/817#issuecomment-565730122
     //   Still try to load filter lists regardless of whether a serious error
     //   occurred in the previous initialization steps.
-    let selfieIsValid = false;
-    try {
-        selfieIsValid = await µb.selfieManager.load();
-        if ( selfieIsValid === true ) {
-            ubolog(`Loaded filtering engine from selfie ${Date.now()-vAPI.T0} ms after launch`);
-        }
-    } catch (ex) {
-        console.trace(ex);
-    }
-    if ( selfieIsValid !== true ) {
-        try {
-            await µb.loadFilterLists();
-            ubolog(`Filter lists ready ${Date.now()-vAPI.T0} ms after launch`);
-        } catch (ex) {
-            console.trace(ex);
-        }
+    const selfieIsValid = await startupStep('saved engine', ( ) =>
+        µb.selfieManager.load()
+    ) === true;
+    if ( selfieIsValid ) {
+        ubolog(`Loaded filtering engine from selfie ${Date.now()-vAPI.T0} ms after launch`);
+    } else {
+        await startupStep('filter lists', ( ) => µb.loadFilterLists());
+        ubolog(`Filter lists ready ${Date.now()-vAPI.T0} ms after launch`);
     }
 
-    await scriptletFilteringEngine.start();
+    await startupStep('scriptlets', ( ) => scriptletFilteringEngine.start(), 5);
 
     // https://github.com/uBlockOrigin/uBlock-issues/issues/974
     //   This can be used to defer filtering decision-making.
     µb.readyToFilter = true;
+    onFiltersReady();
 
-    await frameManager.start();
+    await startupStep('open tabs', ( ) => frameManager.start(), 5);
 
     // Start network observers.
     const suspended = µb.userSettings.suspendUntilListsAreLoaded;
     if ( suspended !== true ) {
-        for ( const [ tabId, pageStore ] of µb.pageStores ) {
-            if ( pageStore.isTrusted() ) { continue; }
-            if ( vAPI.net.hasUnprocessedRequest(tabId) === false ) { continue; }
-            pageStore.hasUnprocessedRequest = true;
-        }
+        await startupStep('unprocessed requests', ( ) => {
+            for ( const [ tabId, pageStore ] of µb.pageStores ) {
+                if ( pageStore.isTrusted() ) { continue; }
+                if ( vAPI.net.hasUnprocessedRequest(tabId) === false ) { continue; }
+                pageStore.hasUnprocessedRequest = true;
+            }
+        });
     }
-    webRequest.start({ discard: suspended !== true });
-    vAPI.setDefaultIcon('', '');
+    await startupStep('network', ( ) => {
+        webRequest.start({ discard: suspended !== true });
+    });
+    await startupStep('toolbar icon', ( ) => {
+        vAPI.setDefaultIcon('', '');
+    });
 
     // Force an update of the context menu according to the currently
     // active tab.
-    contextMenu.update();
+    await startupStep('context menu', ( ) => {
+        contextMenu.update();
+    });
 
     // https://github.com/uBlockOrigin/uBlock-issues/issues/717
     //   Prevent the extension from being restarted mid-session.
-    browser.runtime.onUpdateAvailable.addListener(details => {
-        const toInt = vAPI.app.intFromVersion;
-        if (
-            µb.hiddenSettings.extensionUpdateForceReload === true ||
-            toInt(details.version) <= toInt(vAPI.app.version)
-        ) {
-            vAPI.app.restart();
-        }
+    await startupStep('extension update', ( ) => {
+        browser.runtime.onUpdateAvailable.addListener(details => {
+            const toInt = vAPI.app.intFromVersion;
+            if (
+                µb.hiddenSettings.extensionUpdateForceReload === true ||
+                toInt(details.version) <= toInt(vAPI.app.version)
+            ) {
+                vAPI.app.restart();
+            }
+        });
     });
 
     µb.supportStats.allReadyAfter = `${Date.now() - vAPI.T0} ms`;
@@ -417,8 +468,9 @@ function createDefaultProps() {
 
     // https://github.com/chrisaljoudi/uBlock/issues/184
     //   Check for updates not too far in the future.
-    io.addObserver(µb.assetObserver.bind(µb));
-    if ( µb.userSettings.autoUpdate ) {
+    await startupStep('list updates', async ( ) => {
+        io.addObserver(µb.assetObserver.bind(µb));
+        if ( µb.userSettings.autoUpdate !== true ) { return; }
         let needEmergencyUpdate = false;
         const entries = await io.getUpdateAges({
             filters: µb.selectedFilterLists,
@@ -437,22 +489,30 @@ function createDefaultProps() {
             updateDelay,
             fetchDelay: needEmergencyUpdate ? 1000 : undefined
         });
-    }
+    });
 
     // Process alarm queue
-    while ( µb.alarmQueue.length !== 0 ) {
-        const what = µb.alarmQueue.shift();
-        ubolog(`Processing alarm event from suspended state: '${what}'`);
-        switch ( what ) {
-        case 'assetUpdater':
-            µb.scheduleAssetUpdater({ auto: true, updateDelay: 2000, fetchDelay : 1000 });
-            break;
-        case 'createSelfie':
-            µb.selfieManager.create();
-            break;
-        case 'saveLocalSettings':
-            µb.saveLocalSettings();
-            break;
+    await startupStep('alarms', ( ) => {
+        while ( µb.alarmQueue.length !== 0 ) {
+            const what = µb.alarmQueue.shift();
+            ubolog(`Processing alarm event from suspended state: '${what}'`);
+            switch ( what ) {
+            case 'assetUpdater':
+                µb.scheduleAssetUpdater({ auto: true, updateDelay: 2000, fetchDelay : 1000 });
+                break;
+            case 'createSelfie':
+                µb.selfieManager.create();
+                break;
+            case 'saveLocalSettings':
+                µb.saveLocalSettings();
+                break;
+            }
         }
-    }
-})();
+    });
+}
+
+// [uBlock-UXP] Kept once the filters are loaded, not at the end of start():
+// it is what the Filter lists pane waits for.
+µb.isReadyPromise = new Promise(resolve => {
+    start(resolve);
+});

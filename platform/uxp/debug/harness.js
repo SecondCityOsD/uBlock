@@ -49,6 +49,9 @@
 //                        install, a reload of all lists, a selfie save
 //             'compile'  ... check that the engine's worker compiles each
 //                        list as uBO's own compiler does, byte for byte
+//             'few-lists' ... check a start with hardly any list selected
+//             'start-failures' ... check that uBO blocks and keeps the
+//                        user's lists when steps of its startup fail
 //             and write <scenario>.json
 //   autoQuit  true    quit the application once the scenario is done
 // Without autoQuit, a manually installed debug build never quits the browser.
@@ -4973,6 +4976,181 @@ const runFewLists = async function() {
     return report;
 };
 
+/******************************************************************************/
+
+// Steps of uBO's startup which fail (startupStep() in start.js): uBO blocks all
+// the same, and keeps the user's lists. Its background page is started again
+// for each, with the browser API failing the way it would.
+const START_HOST = 'uxp-start.test';
+// One the default lists block.
+const START_AD_HOST = 'ad.doubleclick.net';
+
+const startRoutes = function(path) {
+    switch ( path ) {
+    case '/page.html':
+        return { type: 'text/html', body: '<!doctype html><html><head><title>start</title></head><body></body></html>' };
+    case '/list.txt':
+        return { type: 'text/plain', body: `! Title: Imported\n||${START_HOST}^*/uxp-imported/\n` };
+    case '/image.svg':
+    case '/uxp-imported/image.svg':
+        return { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>' };
+    }
+    return null;
+};
+
+const runStartFailures = async function() {
+    const report = {};
+    const checks = {};
+    let failure = null;
+    const check = (name, ok, seen) => {
+        checks[name] = ok ? 'PASS' : `FAIL: ${JSON.stringify(seen)}`;
+    };
+    const server = new TestServer(startRoutes);
+    server.start();
+    Services.prefs.setBoolPref('network.stricttransportsecurity.preloadlist', false);
+    const urlOf = (host, path) => `http://${host}:${server.port}${path}`;
+    const importedList = urlOf(START_HOST, '/list.txt');
+    const userLists = [ 'easylist', importedList, 'user-filters' ];
+    const same = (a, b) => JSON.stringify(Array.from(a).sort()) === JSON.stringify(Array.from(b).sort());
+    try {
+        const { ext } = await whenUBOReady();
+        const storage = ext.coreAPIs.build().storage.local;
+        const read = storage.get.fn;
+        // Its API is made anew for each page.
+        const tabsModule = ext.apiModules.find(module => {
+            const { tabs } = module.build();
+            return tabs !== undefined && tabs.query !== undefined;
+        });
+        const buildTabs = tabsModule.build;
+        let queryFails = false;
+        tabsModule.build = function(...args) {
+            const tree = buildTabs.apply(this, args);
+            const query = tree.tabs.query.fn;
+            tree.tabs.query.fn = async (context, info) => {
+                if ( queryFails && info.discarded === false ) { throw new Error('planted: tabs'); }
+                return query(context, info);
+            };
+            return tree;
+        };
+        // What the user's storage holds, whatever uBO is told.
+        const saved = async key => (await read(null, key))[key];
+        const ubo = ( ) => Cu.waiveXrays(ext.background.window).µBlock;
+        // Starts uBO again, with `failing` for the keys it can't read.
+        const start = async ({ failing = ( ) => false, noTabs = false } = {}) => {
+            queryFails = noTabs;
+            storage.get.fn = async (context, keys) => {
+                if ( failing(JSON.stringify(keys)) ) { throw new Error('planted: storage'); }
+                return read(context, keys);
+            };
+            ext.background.stop();
+            ext.startBackground();
+            const page = await openTab(urlOf(START_HOST, '/page.html'));
+            const { µb } = await whenUBOReady();
+            const seen = {
+                ready: µb.supportStats.allReadyAfter,
+                errors: Object.keys(plain(µb.supportStats.startupErrors || {})),
+                lists: plain(µb.selectedFilterLists),
+                saved: await saved('selectedFilterLists'),
+                savedImported: await saved('importedLists'),
+                image: await pageLoadsImage(page.doc, urlOf(START_HOST, '/image.svg')),
+                ad: await pageLoadsImage(page.doc, urlOf(START_AD_HOST, '/image.svg')),
+                importedAd: await pageLoadsImage(page.doc, urlOf(START_HOST, '/uxp-imported/image.svg')),
+            };
+            page.close();
+            return seen;
+        };
+        const blocks = seen => seen.image === 'loaded' && seen.ad === 'error';
+        const keptSaved = seen => same(seen.saved, userLists) && same(seen.savedImported, [ importedList ]);
+
+        // The user's lists, an imported one included, and the engine saved.
+        const select = async ( ) => {
+            const page = Cu.waiveXrays(ext.background.window);
+            ubo().applyFilterListSelection(Cu.cloneInto({
+                toSelect: [ 'easylist', 'user-filters' ],
+                toImport: importedList,
+            }, page));
+            await ubo().loadFilterLists();
+        };
+        await select();
+        await ubo().selfieManager.create();
+        // Written by a worker, which goes with the background page.
+        await sleep(3000);
+
+        const normal = report.normal = await start();
+        check('normal', blocks(normal) && normal.importedAd === 'error' && keptSaved(normal) &&
+            same(normal.lists, userLists) && normal.errors.length === 0 &&
+            normal.ready.includes('selfie'), normal);
+
+        const selection = report.selection = await start({
+            failing: keys => keys === '"selectedFilterLists"',
+        });
+        check('selectionUnread', blocks(selection) && selection.importedAd === 'error' &&
+            keptSaved(selection) && same(selection.lists, userLists) &&
+            same(selection.errors, [ 'saved settings' ]), selection);
+
+        const tabs = report.tabs = await start({ noTabs: true });
+        check('tabsUnknown', blocks(tabs) && tabs.importedAd === 'error' &&
+            keptSaved(tabs) && same(tabs.errors, [ 'open tabs' ]), tabs);
+
+        const settings = report.settings = await start({
+            failing: keys => keys.includes('advancedUserEnabled'),
+        });
+        // As its Filter lists pane does: the lists are gone through again.
+        await ubo().getAvailableLists();
+        settings.savedAfter = await saved('selectedFilterLists');
+        check('settingsUnread', blocks(settings) && keptSaved(settings) &&
+            same(settings.savedAfter, userLists) &&
+            same(settings.errors, [ 'saved settings' ]), settings);
+
+        // Nothing can be read, no engine saved: the default lists, for this
+        // session only, no engine saved from them.
+        await ubo().selfieManager.destroy();
+        await sleep(500);
+        const storageFails = report.storage = await start({ failing: ( ) => true });
+        await ubo().selfieManager.create();
+        await sleep(3000);
+        check('storageUnread', blocks(storageFails) && keptSaved(storageFails) &&
+            storageFails.lists.length > 5 && storageFails.ready.includes('selfie') === false &&
+            storageFails.errors.includes('saved rules') &&
+            storageFails.errors.includes('saved settings'), storageFails);
+
+        const after = report.after = await start();
+        check('normalAfter', blocks(after) && after.importedAd === 'error' && keptSaved(after) &&
+            same(after.lists, userLists) && after.errors.length === 0 &&
+            after.ready.includes('selfie') === false, after);
+
+        const pane = await openTab(ext.getURL('3p-filters.html'));
+        const entries = ( ) => pane.doc.querySelectorAll('.listEntry[data-key]').length;
+        report.pane = {
+            entries: await waitFor(entries, 10000, 'the lists').catch(( ) => 0),
+            unsaved: Cu.waiveXrays(pane.doc.defaultView).hasUnsavedData(),
+        };
+        check('pane', report.pane.entries > 5 && report.pane.unsaved === false, report.pane);
+        pane.close();
+
+        // The user's own choice is saved, whatever could not be read before.
+        await start({ failing: keys => keys === '"selectedFilterLists"' });
+        ubo().applyFilterListSelection(Cu.cloneInto(
+            { toSelect: [ 'user-filters' ] }, Cu.waiveXrays(ext.background.window)
+        ));
+        await sleep(500);
+        report.chosen = await saved('selectedFilterLists');
+        check('userChoiceSaved', same(report.chosen, [ 'user-filters' ]), report.chosen);
+    } catch (ex) {
+        failure = String(ex);
+    } finally {
+        server.stop();
+    }
+    report.summary = {
+        app: `${Services.appinfo.name} ${Services.appinfo.version}`,
+        checks,
+        failure,
+    };
+    return report;
+};
+
+/******************************************************************************/
+
 const scenarios = {
     script: runScript,
     probe: runProbes,
@@ -4995,6 +5173,7 @@ const scenarios = {
     compile: runCompile,
     reset: runReset,
     'few-lists': runFewLists,
+    'start-failures': runStartFailures,
 };
 
 // Filters and user settings given to uBO through managed storage.
@@ -5025,6 +5204,7 @@ const SCENARIO_USER_SETTINGS = {
     stalls: [ [ 'autoUpdate', 'false' ] ],
     compile: [ [ 'autoUpdate', 'false' ] ],
     'few-lists': [ [ 'autoUpdate', 'false' ] ],
+    'start-failures': [ [ 'autoUpdate', 'false' ] ],
 };
 
 // Test pages served under a name of their own (network.dns.localDomains).
@@ -5039,6 +5219,7 @@ const SCENARIO_HOSTS = {
     upgrade: STOP_HOST,
     legacy: STOP_HOST,
     stalls: STOP_HOST,
+    'start-failures': [ START_HOST, START_AD_HOST ].join(),
 };
 
 const runScenario = async function(name) {
