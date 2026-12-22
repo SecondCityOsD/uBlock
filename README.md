@@ -73,7 +73,7 @@ eMatrix can stay: the two work side by side.
     </tbody>
 </table>
 
-uBO works here as it does on Firefox, so [uBO's wiki][uBO Wiki] is the documentation of this port too.
+uBO works here as it does on Firefox, so [uBO's wiki][uBO Wiki] is the documentation of this port too. What is particular to this port is in [its own wiki][Wiki].
 
 ## What is different on UXP
 
@@ -87,13 +87,13 @@ It runs with the browser's own privileges, and uses them to hide things sooner a
 - Most filters which remove inline scripts work without holding the page back.
 - Each page gets only the scriptlets which apply to it.
 
-Each of these can be turned off in the [advanced settings][Advanced Settings], under the names which start with `uxp`.
+The wiki explains [each change][Differences], with what it gains and what it costs. Each of these can be turned off in the [advanced settings][Advanced Settings], under the names which start with `uxp`.
 
 Pale Moon and Basilisk have no sync service for add-ons, so what uBO puts in its "cloud storage" stays on your computer.
 
 ## Support
 
-- **Something doesn't work:** open uBO's dashboard, then its _Support_ pane. Its button opens a [new issue][Issues] here, with the troubleshooting information filled in for you to check.
+- **Something doesn't work:** [Troubleshooting][Troubleshooting] tells what to try first. To report it, open uBO's dashboard, then its _Support_ pane. Its button opens a [new issue][Issues] here, with the troubleshooting information filled in for you to check.
 - **Questions and ideas:** [Discussions][Discussions].
 
 Please report problems with this port here, not to uBlock Origin's own repository.
@@ -135,7 +135,6 @@ Free and open source. If you want to help, think of the people who maintain the 
 [uBO]: https://github.com/gorhill/uBlock
 [uBO Wiki]: https://github.com/gorhill/uBlock/wiki
 [uBO Contributors]: https://github.com/gorhill/uBlock/graphs/contributors
-[Advanced Settings]: https://github.com/gorhill/uBlock/wiki/Advanced-settings
 [gorhill]: https://github.com/gorhill
 [Crowdin]: https://crowdin.com/project/ublock
 
@@ -143,6 +142,11 @@ Free and open source. If you want to help, think of the people who maintain the 
 [Basilisk]: https://www.basilisk-browser.org/
 [UXP]: https://repo.palemoon.org/MoonchildProductions/UXP
 [Node]: https://nodejs.org/
+
+[Wiki]: https://github.com/SecondCityOsD/uBlock/wiki
+[Differences]: https://github.com/SecondCityOsD/uBlock/wiki/What-is-different-from-uBlock-Origin
+[Advanced Settings]: https://github.com/SecondCityOsD/uBlock/wiki/Advanced-settings
+[Troubleshooting]: https://github.com/SecondCityOsD/uBlock/wiki/Troubleshooting
 
 [Latest]: https://github.com/SecondCityOsD/uBlock/releases/latest
 [Releases]: https://github.com/SecondCityOsD/uBlock/releases
