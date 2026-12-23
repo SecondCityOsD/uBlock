@@ -29,7 +29,7 @@
 
 /* global Cc, Ci, Cr, Cu, Services, XPCOMUtils, dispatch,
           MatchPattern, outerWindowIdOf, EventManager, ExtensionError,
-          apiAsync */
+          apiAsync, hasTabs, browserWindows, recentBrowserWindow */
 /* exported createTabsAPIs, errorNameOf */
 
 'use strict';
@@ -59,18 +59,11 @@ const errorNameOf = function(status) {
     return errorNames.get(status) || `NS_ERROR_${status}`;
 };
 
-const browserWindows = function() {
-    const out = [];
-    const windows = Services.wm.getEnumerator('navigator:browser');
-    while ( windows.hasMoreElements() ) {
-        const win = windows.getNext();
-        if ( win.closed === false && win.gBrowser ) { out.push(win); }
-    }
-    return out;
+// A browser window, with its tabs.
+const isBrowserWindow = function(win) {
+    const root = win.document.documentElement;
+    return root !== null && root.getAttribute('windowtype') === 'navigator:browser' && hasTabs(win);
 };
-
-const isBrowserWindow = win =>
-    win.document.documentElement.getAttribute('windowtype') === 'navigator:browser';
 
 const frameIdOf = win => win.top === win ? 0 : outerWindowIdOf(win);
 const parentFrameIdOf = win => win.top === win ? -1 : frameIdOf(win.parent);
@@ -218,8 +211,16 @@ const TabTracker = class {
     }
 
     start() {
-        for ( const win of browserWindows() ) {
-            this.attachWindow(win);
+        // Of any type: a window's is unknown until its document is there.
+        const windows = Services.wm.getEnumerator(null);
+        while ( windows.hasMoreElements() ) {
+            const win = windows.getNext();
+            if ( win.closed ) { continue; }
+            if ( isBrowserWindow(win) ) {
+                this.attachWindow(win);
+            } else {
+                this.attachOnceLoaded(win);
+            }
         }
         Services.ww.registerNotification(this.windowWatcher);
     }
@@ -253,12 +254,13 @@ const TabTracker = class {
 
     tabForBrowser(browser) {
         if ( browser === null || browser === undefined ) { return null; }
-        let gBrowser;
+        let win;
         try {
-            gBrowser = browser.ownerGlobal && browser.ownerGlobal.gBrowser;
+            win = browser.ownerGlobal;
         } catch {
         }
-        if ( !gBrowser ) { return null; }
+        if ( !win || hasTabs(win) === false ) { return null; }
+        const { gBrowser } = win;
         if ( typeof gBrowser.getTabForBrowser === 'function' ) {
             // Basilisk returns undefined for a browser it no longer knows.
             return gBrowser.getTabForBrowser(browser) || null;
@@ -316,7 +318,7 @@ const TabTracker = class {
             const tab = this.tabForContext(context);
             if ( tab !== null ) { return tab.ownerGlobal; }
         }
-        return Services.wm.getMostRecentWindow('navigator:browser');
+        return recentBrowserWindow();
     }
 
     convertTab(tab) {
@@ -465,14 +467,14 @@ const TabTracker = class {
     whenLoaded(win) {
         const doc = win.document;
         if ( doc.readyState === 'complete' && doc.documentURI !== 'about:blank' ) {
-            return Promise.resolve(isBrowserWindow(win) && win.gBrowser !== undefined);
+            return Promise.resolve(isBrowserWindow(win));
         }
         if ( this.stopped ) { return Promise.resolve(false); }
         let loading = this.loadingWindows.get(win);
         if ( loading === undefined ) {
             loading = {
                 onLoad: ( ) => {
-                    this.settleLoading(win, isBrowserWindow(win) && win.gBrowser !== undefined);
+                    this.settleLoading(win, isBrowserWindow(win));
                 },
                 waiters: [],
             };
@@ -492,15 +494,20 @@ const TabTracker = class {
         }
     }
 
-    // What runs once a window has loaded reads `this.stopped` first: the
+    // A window which just opened, or was still loading as the tracker
+    // started. What runs once it has loaded reads `this.stopped` first: the
     // module's globals may be gone by then.
+    attachOnceLoaded(win) {
+        this.whenLoaded(win).then(ready => {
+            if ( ready === false || this.stopped ) { return; }
+            this.attachWindow(win, true);
+            this.windowEvents.onCreated.fire(this.convertWindow(win));
+        });
+    }
+
     onWindowWatcher(win, topic) {
         if ( topic === 'domwindowopened' ) {
-            this.whenLoaded(win).then(ready => {
-                if ( ready === false || this.stopped ) { return; }
-                this.attachWindow(win, true);
-                this.windowEvents.onCreated.fire(this.convertWindow(win));
-            });
+            this.attachOnceLoaded(win);
             return;
         }
         if ( topic !== 'domwindowclosed' ) { return; }
@@ -903,7 +910,7 @@ const TabTracker = class {
 
     query(context, info) {
         const current = this.currentWindow(context);
-        const lastFocused = Services.wm.getMostRecentWindow('navigator:browser');
+        const lastFocused = recentBrowserWindow();
         const urls = info.url !== undefined ? new MatchPattern(info.url) : null;
         const title = typeof info.title === 'string'
             ? new RegExp(`^${info.title.split('*').map(s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`)
@@ -1126,12 +1133,12 @@ const createTabsAPIs = function(extension) {
                         tracker.convertWindow(tracker.windowOrThrow(context, WINDOW_ID_CURRENT), populate(info))
                     ),
                     getLastFocused: apiAsync((context, info) => {
-                        const win = Services.wm.getMostRecentWindow('navigator:browser');
+                        const win = recentBrowserWindow();
                         if ( win === null ) { throw new ExtensionError('No browser window'); }
                         return tracker.convertWindow(win, populate(info));
                     }),
                     getAll: apiAsync((context, info) =>
-                        browserWindows().map(win => tracker.convertWindow(win, populate(info)))
+                        Array.from(browserWindows(), win => tracker.convertWindow(win, populate(info)))
                     ),
                     create: apiAsync((context, data) => tracker.createWindow(context, data || {})),
                     update: apiAsync((context, windowId, info) => tracker.updateWindow(context, windowId, info || {})),

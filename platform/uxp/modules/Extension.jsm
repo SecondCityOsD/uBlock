@@ -36,7 +36,8 @@
           forgetCoreData, PREF_MANAGED_STORAGE, createTabsAPIs,
           createWebRequestAPIs, createContentAPIs, createUIAPIs,
           forgetBrowserUI, createNetworkAPIs, createOtherBlockersNotice */
-/* exported EXPORTED_SYMBOLS, Extension, dispatchSoon */
+/* exported EXPORTED_SYMBOLS, Extension, dispatchSoon, hasTabs,
+            browserWindows, recentBrowserWindow */
 
 'use strict';
 
@@ -120,6 +121,27 @@ var dispatchSoon = function(fn) {
             Cu.reportError(ex);
         }
     });
+};
+
+// Whether a browser window has its tabs. One still loading may have its
+// `gBrowser`, the element, before the binding which gives it the rest: it
+// counts as no window yet, or whatever goes through all tabs fails on it.
+var hasTabs = win => Boolean(win.gBrowser && win.gBrowser.tabs);
+
+// The open browser windows which have their tabs.
+var browserWindows = function*() {
+    const windows = Services.wm.getEnumerator('navigator:browser');
+    while ( windows.hasMoreElements() ) {
+        const win = windows.getNext();
+        if ( win.closed === false && hasTabs(win) ) { yield win; }
+    }
+};
+
+// The one used last, null if there is none.
+var recentBrowserWindow = function() {
+    const recent = Services.wm.getMostRecentWindow('navigator:browser');
+    if ( recent !== null && hasTabs(recent) ) { return recent; }
+    return Array.from(browserWindows()).pop() || null;
 };
 
 const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -903,10 +925,7 @@ var Extension = class {
 
     // The extension's pages in the browser's tabs.
     * ownTabs() {
-        const windows = Services.wm.getEnumerator('navigator:browser');
-        while ( windows.hasMoreElements() ) {
-            const win = windows.getNext();
-            if ( win.closed || !win.gBrowser ) { continue; }
+        for ( const win of browserWindows() ) {
             for ( const tab of win.gBrowser.tabs ) {
                 let url = '';
                 try {

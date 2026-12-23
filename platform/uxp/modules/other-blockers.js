@@ -28,7 +28,8 @@
 //
 // Loaded into Extension.jsm's global (see there).
 
-/* global Cu, Services, dispatch, NAME_PREFIX, PREF_BRANCH */
+/* global Cu, Services, dispatch, NAME_PREFIX, PREF_BRANCH, hasTabs,
+          browserWindows */
 /* exported createOtherBlockersNotice */
 
 'use strict';
@@ -52,14 +53,6 @@ const WINDOW_READY_TOPIC = 'browser-delayed-startup-finished';
 
 const noticeBoxOf = win =>
     win.document.getElementById('global-notificationbox') || win.gBrowser.getNotificationBox();
-
-const browserWindows = function*() {
-    const windows = Services.wm.getEnumerator('navigator:browser');
-    while ( windows.hasMoreElements() ) {
-        const win = windows.getNext();
-        if ( win.closed === false && win.gBrowser ) { yield win; }
-    }
-};
 
 const keptIds = ( ) => {
     try {
@@ -114,7 +107,7 @@ const OtherBlockersNotice = class {
 
     show(blockers) {
         const win = Services.wm.getMostRecentWindow('navigator:browser');
-        if ( win === null || win.gBrowser === undefined || win.document.readyState !== 'complete' ) {
+        if ( win === null || hasTabs(win) === false || win.document.readyState !== 'complete' ) {
             this.waitForWindow();
             return;
         }

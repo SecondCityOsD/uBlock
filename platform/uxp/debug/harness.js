@@ -731,8 +731,18 @@ const waitFor = async function(fn, timeout, what) {
 // Page data, read through Xray waivers, as plain chrome data.
 const plain = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 
+// The open browser windows, those without their tabs too (see
+// windowsWithoutTabs()).
+const browserWindows = function*() {
+    const windows = Services.wm.getEnumerator('navigator:browser');
+    while ( windows.hasMoreElements() ) { yield windows.getNext(); }
+};
+
 const openTab = async function(url) {
-    const win = Services.wm.getMostRecentWindow('navigator:browser');
+    const recent = Services.wm.getMostRecentWindow('navigator:browser');
+    const win = recent.gBrowser.tabs !== undefined
+        ? recent
+        : Array.from(browserWindows()).find(win => win.gBrowser.tabs !== undefined);
     const tab = win.gBrowser.addTab(url);
     win.gBrowser.selectedTab = tab;
     const doc = await waitFor(( ) => {
@@ -1039,11 +1049,8 @@ const TestServer = class {
 
 const openTabs = function() {
     const out = [];
-    const windows = Services.wm.getEnumerator('navigator:browser');
-    while ( windows.hasMoreElements() ) {
-        for ( const tab of windows.getNext().gBrowser.tabs ) {
-            out.push(tab);
-        }
+    for ( const win of browserWindows() ) {
+        out.push(...win.gBrowser.tabs);
     }
     return out;
 };
@@ -4998,6 +5005,46 @@ const startRoutes = function(path) {
     return null;
 };
 
+// Browser windows as they are early in their loading: their `gBrowser` is
+// there, their tabs aren't. The style sheet which gives the element its
+// binding is overruled in the windows opened until `stop()`.
+const windowsWithoutTabs = function() {
+    const sheets = Cc['@mozilla.org/content/style-sheet-service;1']
+        .getService(Ci.nsIStyleSheetService);
+    const sheet = Services.io.newURI(`data:text/css,${encodeURIComponent(
+        'tabbrowser:not([uxp-built]) { -moz-binding: none !important }'
+    )}`, null, null);
+    // Gives a window its tabs, or keeps those it has.
+    const build = win => {
+        win.gBrowser.setAttribute('uxp-built', 'true');
+        win.gBrowser.getBoundingClientRect();
+    };
+    for ( const win of browserWindows() ) { build(win); }
+    sheets.loadAndRegisterSheet(sheet, sheets.AGENT_SHEET);
+    return {
+        build,
+        // `onLoading` is called while the window loads.
+        async open(onLoading = ( ) => {}) {
+            const win = Services.wm.getMostRecentWindow('navigator:browser').OpenBrowserWindow();
+            let loading = false;
+            const onContent = ( ) => {
+                if ( loading || !win.gBrowser ) { return; }
+                loading = true;
+                onLoading(win);
+            };
+            win.addEventListener('DOMContentLoaded', onContent, true);
+            await waitFor(( ) => loading && win.document.readyState === 'complete', 20000, 'the new window');
+            win.removeEventListener('DOMContentLoaded', onContent, true);
+            return win;
+        },
+        async close(win) {
+            win.close();
+            await waitFor(( ) => Array.from(browserWindows()).includes(win) === false, 10000, 'the window to close');
+        },
+        stop() { sheets.unregisterSheet(sheet, sheets.AGENT_SHEET); },
+    };
+};
+
 const runStartFailures = async function() {
     const report = {};
     const checks = {};
@@ -5091,6 +5138,48 @@ const runStartFailures = async function() {
         const tabs = report.tabs = await start({ noTabs: true });
         check('tabsUnknown', blocks(tabs) && tabs.importedAd === 'error' &&
             keptSaved(tabs) && same(tabs.errors, [ 'open tabs' ]), tabs);
+
+        // Beside a browser window which has no tabs yet, uBO starts as if
+        // that window weren't there (issue 6).
+        const windows = windowsWithoutTabs();
+        const early = await windows.open();
+        const beside = report.beside = await start();
+        beside.windowTabs = typeof early.gBrowser.tabs;
+        await windows.close(early);
+        check('besideLoadingWindow', beside.windowTabs === 'undefined' && blocks(beside) &&
+            beside.importedAd === 'error' && keptSaved(beside) &&
+            beside.errors.length === 0 && beside.ready.includes('selfie'), beside);
+
+        // The tabs' tracker, started while a window loads, takes it up once
+        // it has loaded.
+        const taken = report.taken = {};
+        const tracker = new ext.tabTracker.constructor(ext);
+        const before = openTabs().length;
+        const late = await windows.open(win => {
+            taken.windowTabs = typeof win.gBrowser.tabs;
+            try {
+                tracker.start();
+                taken.tabs = tracker.query(null, {}).length - before;
+            } catch (ex) {
+                taken.error = String(ex);
+            }
+            taken.attached = tracker.windows.has(win);
+            windows.build(win);
+        });
+        windows.stop();
+        await sleep(500);
+        taken.attachedAfter = tracker.windows.has(late);
+        taken.byUBO = ext.tabTracker.windows.has(late);
+        try {
+            taken.tabsAfter = tracker.query(null, {}).length - before;
+            tracker.stop();
+        } catch (ex) {
+            taken.errorAfter = String(ex);
+        }
+        await windows.close(late);
+        check('loadingWindowTakenUp', taken.windowTabs === 'undefined' &&
+            taken.error === undefined && taken.tabs === 0 && taken.attached === false &&
+            taken.attachedAfter && taken.tabsAfter === 1 && taken.byUBO, taken);
 
         const settings = report.settings = await start({
             failing: keys => keys.includes('advancedUserEnabled'),

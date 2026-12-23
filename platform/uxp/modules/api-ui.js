@@ -36,7 +36,7 @@
 
 /* global Cc, Ci, Cu, Services, dispatch, windowUtilsOf, outerWindowIdOf, logMessage,
           MatchPattern, EventManager, ExtensionError, apiSync, apiAsync,
-          NAME_PREFIX, PREF_BRANCH */
+          NAME_PREFIX, PREF_BRANCH, hasTabs, recentBrowserWindow */
 /* exported createUIAPIs, forgetBrowserUI */
 
 'use strict';
@@ -840,7 +840,7 @@ const BrowserAction = class {
     /**************************************************************************/
 
     selectedTabIdOf(win) {
-        return win.gBrowser ? this.ui.tracker.getId(win.gBrowser.selectedBrowser) : undefined;
+        return hasTabs(win) ? this.ui.tracker.getId(win.gBrowser.selectedBrowser) : undefined;
     }
 
     stateOf(tabId) {
@@ -852,7 +852,7 @@ const BrowserAction = class {
     // the extension's own title: the tab's, which uBO ends with the page's
     // count, would show under the icon ("Icons and Text") and in Customize.
     renderWindow(win, node = this.host.nodeIn(win)) {
-        if ( node === null || !win.gBrowser ) { return; }
+        if ( node === null || hasTabs(win) === false ) { return; }
         const state = this.stateOf(this.selectedTabIdOf(win));
         node.setAttribute('label', this.manifestDefaults.title);
         if ( this.tooltipVisible ) {
@@ -1036,7 +1036,7 @@ const BrowserAction = class {
             disable: enabler(false),
             isEnabled: getter('enabled'),
             openPopup: apiAsync(( ) => {
-                const win = Services.wm.getMostRecentWindow('navigator:browser');
+                const win = recentBrowserWindow();
                 if ( win !== null ) { this.trigger(win); }
             }),
             onClicked: this.onClicked,
@@ -1598,7 +1598,7 @@ const OptionsPage = class {
         if ( this.url === '' ) {
             throw new ExtensionError('No `options_ui` declared');
         }
-        const win = Services.wm.getMostRecentWindow('navigator:browser');
+        const win = recentBrowserWindow();
         if ( win === null ) {
             throw new ExtensionError('No browser window available');
         }
