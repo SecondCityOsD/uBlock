@@ -367,6 +367,57 @@ const SlowScriptLimit = class {
 
 /******************************************************************************/
 
+// With JavaScript off (`javascript.enabled`), UXP runs no script of a
+// moz-extension: page either: uBO's background page would never start, nor
+// would its popup and dashboard work. Firefox exempts extensions' pages
+// (PrincipalImmuneToScriptPolicy()); in UXP, the engine's domain policy
+// makes such exceptions, by address: uBO's alone.
+// Web pages stay without scripts. The engine has one domain policy at a time,
+// for whoever asks first, so ours is there only while JavaScript is off. A
+// page keeps what applied as it was loaded.
+
+const JAVASCRIPT_PREF = 'javascript.enabled';
+
+const ScriptExemption = class {
+    constructor(uri) {
+        this.uri = uri;
+        this.policy = null;
+    }
+
+    start() {
+        Services.prefs.addObserver(JAVASCRIPT_PREF, this, false);
+        this.observe();
+    }
+
+    stop() {
+        Services.prefs.removeObserver(JAVASCRIPT_PREF, this);
+        this.end();
+    }
+
+    observe() {
+        if ( Services.prefs.getBoolPref(JAVASCRIPT_PREF) ) {
+            this.end();
+            return;
+        }
+        if ( this.policy !== null ) { return; }
+        const ssm = Services.scriptSecurityManager;
+        if ( ssm.domainPolicyActive ) {
+            logMessage(`${JAVASCRIPT_PREF} is off and another add-on decides where scripts run: uBO may not start`);
+            return;
+        }
+        this.policy = ssm.activateDomainPolicy();
+        this.policy.whitelist.add(this.uri);
+    }
+
+    end() {
+        if ( this.policy === null ) { return; }
+        this.policy.deactivate();
+        this.policy = null;
+    }
+};
+
+/******************************************************************************/
+
 // moz-extension: for this extension, served the way Firefox serves it.
 //
 // UXP's moz-extension: handler substitutes the package's jar:file: URL, and
@@ -1167,8 +1218,11 @@ var Extension = class {
             (this.manifest.permissions || []).includes(permission)
         );
         policy.setAddonLocalizeCallback(this.id, s => this.localizeString(s));
+        const scriptExemption = new ScriptExemption(this.baseURI);
+        scriptExemption.start();
 
         this.onShutdown(( ) => {
+            scriptExemption.stop();
             policy.setExtensionURIToAddonIdCallback(previousAddonId);
             policy.setExtensionURILoadCallback(previousLoadable);
             policy.setAddonLoadURICallback(this.id, null);

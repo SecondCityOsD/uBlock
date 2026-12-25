@@ -5040,6 +5040,122 @@ const runFewLists = async function() {
 
 /******************************************************************************/
 
+// JavaScript off (javascript.enabled): uBO starts and works all the same,
+// web pages run no script (ScriptExemption in Extension.jsm).
+const JS_OFF_HOST = 'uxp-js-off.test';
+const JS_OFF_FILTERS = [
+    `||${JS_OFF_HOST}^*/uxp-ad.svg`,
+    `${JS_OFF_HOST}##.uxp-ad`,
+    // uBO's own code, run in the page itself whether the page may or not.
+    `${JS_OFF_HOST}##+js(set-constant, uxpScriptlet, true)`,
+];
+
+const jsOffRoutes = function(path) {
+    if ( path === '/page.html' ) {
+        return { type: 'text/html', body: `<!doctype html><html><head><title>off</title></head><body>
+<p id="script">none</p><script>document.getElementById('script').textContent = 'ran';</script>
+<div class="uxp-ad">ad</div><img id="ok" src="/ok.svg"><img id="ad" src="/uxp-ad.svg">
+</body></html>` };
+    }
+    if ( path.endsWith('.svg') ) {
+        return { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>' };
+    }
+    return null;
+};
+
+const runJavaScriptOff = async function() {
+    const report = {};
+    const checks = {};
+    let failure = null;
+    const check = (name, ok, seen) => {
+        checks[name] = ok ? 'PASS' : `FAIL: ${JSON.stringify(seen)}`;
+    };
+    const ssm = Services.scriptSecurityManager;
+    const server = new TestServer(jsOffRoutes);
+    server.start();
+    const win = Services.wm.getMostRecentWindow('navigator:browser');
+    const visit = async ( ) => {
+        const page = await openTab(`http://${JS_OFF_HOST}:${server.port}/page.html`);
+        const { doc } = page;
+        const styleOf = node => doc.defaultView.getComputedStyle(node).display;
+        await sleep(1500);
+        const seen = {
+            script: doc.getElementById('script').textContent,
+            cosmetic: styleOf(doc.querySelector('.uxp-ad')),
+            ok: doc.getElementById('ok').naturalWidth,
+            ad: doc.getElementById('ad').naturalWidth,
+            scriptlet: Cu.waiveXrays(doc.defaultView).uxpScriptlet === true,
+        };
+        page.close();
+        return seen;
+    };
+    const filtered = seen => seen.cosmetic === 'none' && seen.ok === 8 && seen.ad === 0;
+    try {
+        await whenUBOReady();
+        check('noPolicyWithJavaScript', ssm.domainPolicyActive === false, 'a domain policy is active');
+
+        // What an older version left where its scripts were files.
+        const oldFiles = Services.dirsvc.get('ProfLD', Ci.nsIFile);
+        oldFiles.append('ublock-uxp-page-scripts');
+        oldFiles.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+        const oldFile = oldFiles.clone();
+        oldFile.append('1.js');
+        oldFile.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
+
+        Services.prefs.setBoolPref('javascript.enabled', false);
+        // As the browser starting: a new runtime, a new background page.
+        extension.reload();
+        const { ext, bgWindow } = await whenUBOReady();
+        check('starts', true);
+        check('oldFilesRemoved', oldFiles.exists() === false, oldFiles.path);
+
+        report.off = await visit();
+        check('pageWithoutScripts', report.off.script === 'none', report.off);
+        check('filtersWithoutScripts', filtered(report.off), report.off);
+
+        const lists = await openTab(ext.getURL('3p-filters.html'));
+        report.lists = await waitFor(
+            ( ) => lists.doc.querySelectorAll('.listEntry[data-key]').length,
+            15000, 'the filter lists'
+        ).catch(ex => String(ex));
+        lists.close();
+        check('dashboard', report.lists > 0, report.lists);
+
+        openPopupOf(win);
+        report.popup = await popupLoaded(win).then(( ) => 'loaded', ex => String(ex));
+        check('popup', report.popup === 'loaded', report.popup);
+        const panel = panelOf(findPopupBrowser(win));
+        if ( panel !== null ) { panel.hidePopup(); }
+
+        // On again: all as before, uBO still the one which started.
+        Services.prefs.setBoolPref('javascript.enabled', true);
+        report.on = await visit();
+        check('onAgain', report.on.script === 'ran' && report.on.scriptlet && filtered(report.on) &&
+            ssm.domainPolicyActive === false && ext.background.window === bgWindow, report.on);
+
+        // Someone else's policy is left alone.
+        const others = ssm.activateDomainPolicy();
+        Services.prefs.setBoolPref('javascript.enabled', false);
+        Services.prefs.setBoolPref('javascript.enabled', true);
+        check('othersPolicyKept', ssm.domainPolicyActive, 'deactivated');
+        others.deactivate();
+    } catch (ex) {
+        failure = `${ex}\n${ex && ex.stack}`;
+    } finally {
+        Services.prefs.clearUserPref('javascript.enabled');
+        server.stop();
+    }
+    report.summary = {
+        app: `${Services.appinfo.name} ${Services.appinfo.version}`,
+        checks,
+        failure,
+        ownErrors: ownErrors(consoleLines),
+    };
+    return report;
+};
+
+/******************************************************************************/
+
 // Steps of uBO's startup which fail (startupStep() in start.js): uBO blocks all
 // the same, and keeps the user's lists. Its background page is started again
 // for each, with the browser API failing the way it would.
@@ -5318,6 +5434,7 @@ const scenarios = {
     reset: runReset,
     'few-lists': runFewLists,
     'start-failures': runStartFailures,
+    'js-off': runJavaScriptOff,
 };
 
 // Filters and user settings given to uBO through managed storage.
@@ -5333,6 +5450,7 @@ const SCENARIO_FILTERS = {
     // Its pages opened while uBO reloads (testPage()).
     stalls: STOP_FILTERS,
     'few-lists': [ '||few-lists.test^' ],
+    'js-off': JS_OFF_FILTERS,
 };
 // The lists selected, where not the default ones.
 const SCENARIO_LISTS = {
@@ -5349,6 +5467,7 @@ const SCENARIO_USER_SETTINGS = {
     compile: [ [ 'autoUpdate', 'false' ] ],
     'few-lists': [ [ 'autoUpdate', 'false' ] ],
     'start-failures': [ [ 'autoUpdate', 'false' ] ],
+    'js-off': [ [ 'autoUpdate', 'false' ] ],
 };
 
 // Test pages served under a name of their own (network.dns.localDomains).
@@ -5364,6 +5483,7 @@ const SCENARIO_HOSTS = {
     legacy: STOP_HOST,
     stalls: STOP_HOST,
     'start-failures': [ START_HOST, START_AD_HOST ].join(),
+    'js-off': JS_OFF_HOST,
 };
 
 const runScenario = async function(name) {
