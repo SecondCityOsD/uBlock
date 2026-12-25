@@ -137,7 +137,7 @@ const ASSETS_CACHE = path.join(DIST, 'uAssets-cache');
 // imported over this commit, on a branch of its own (upstream/ replaced by
 // `git -c core.autocrlf=false archive` of the release's tag, without its
 // submodules), merged, and becomes the new PRISTINE_COMMIT.
-const PRISTINE_COMMIT = '275e6ec2b4e739252dfa2dbf8b40679859649427';
+const PRISTINE_COMMIT = '0303c4fa4fcb8c0436554ead06a01ee5ce57556c';
 const CHANGE_MARK = '[uBlock-UXP]';
 
 /******************************************************************************/
