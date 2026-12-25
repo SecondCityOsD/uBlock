@@ -39,7 +39,7 @@
 //
 // Loaded into Extension.jsm's global (see there).
 
-/* global Blob, Cc, Ci, Cr, Cu, Services, NetUtil, URL, NAME_PREFIX, XUL_NS,
+/* global Blob, Cc, Ci, Cr, Cu, Services, URL, NAME_PREFIX, XUL_NS,
           dispatch, dispatchSoon, MatchPattern, windowUtilsOf, Context,
           EventManager, ExtensionError, PageValue, apiSync, apiAsync,
           injectAPI, setTimeout, clearTimeout */
@@ -58,8 +58,6 @@ const DOCUMENT_TOPICS = [
 const NO_HOST_PERMISSION = 'Missing host permission for the tab';
 const NOT_CLONEABLE = 'Script returned non-structured-clonable data';
 const { AGENT_SHEET, AUTHOR_SHEET, USER_SHEET } = Ci.nsIDOMWindowUtils;
-// chrome://page-scripts/content/ (see PageScripts)
-const PAGE_SCRIPTS_PACKAGE = 'page-scripts';
 
 /******************************************************************************/
 
@@ -390,99 +388,47 @@ const Sources = class {
 // the page's CSP. UXP gives chrome code one way there (no evalInWindow, no
 // compileScript): the subscript loader, which compiles a script in its
 // target's global, but loads local URLs only -- not data: nor blob:. So
-// each script's text is written once to a temporary folder, which a chrome
-// package of its own maps: the page sees chrome://<package>/content/<n>.js
-// in stack traces, not a local path nor this add-on's name, and pages
-// cannot load chrome: URLs. A file lasts while a content script holds it.
-// Its first read starts as it is written, off the main thread: a file's
-// first open costs ~50 ms per 100 KB on Windows (antivirus scanning), its
-// next ones ~6 ms, as much as compiling the code in an inline <script>.
+// each script's text gets an address in a chrome package of its own, which
+// the add-on's chrome.manifest maps to a host of moz-extension:, where our
+// protocol handler answers from the texts kept here (see Extension.jsm,
+// ExtensionProtocol.pageScriptOf()). The page sees
+// chrome://page-scripts/content/<n>.js in stack traces, not a local path nor
+// this add-on's name; pages can load neither address. A page can read a
+// script's address (the stack of an Error made as the script calls it), and
+// the same script runs on many sites: nothing in it is of this browser or
+// this session, or sites could tell by it that they have the same visitor.
+//
+// Up to 1.78.0 the texts were files, in the local profile folder: Windows
+// Defender took some for a trojan and removed them, and the scripts of the
+// pages which needed them did not run.
 
-const writeTextFile = function(file, text) {
-    const stream = Cc['@mozilla.org/network/file-output-stream;1']
-        .createInstance(Ci.nsIFileOutputStream);
-    // PR_WRONLY | PR_CREATE_FILE | PR_TRUNCATE
-    stream.init(file, 0x02 | 0x08 | 0x20, 0o600, 0);
-    const converter = Cc['@mozilla.org/intl/converter-output-stream;1']
-        .createInstance(Ci.nsIConverterOutputStream);
-    converter.init(stream, 'UTF-8', 0, 0);
-    try {
-        converter.writeString(text);
-    } finally {
-        converter.close();
-    }
-};
+const PAGE_SCRIPTS_URL = 'chrome://page-scripts/content/';
 
-// A text's SHA-256, of the UTF-8 written to its file: what a file is known
-// by, so that the text itself doesn't stay in memory as long as the file.
-const digestOf = function(text) {
+// UTF-8, a character per byte. Unlike encodeURIComponent(), it takes any text.
+const bytesOf = function(text) {
     const converter = Cc['@mozilla.org/intl/scriptableunicodeconverter']
         .createInstance(Ci.nsIScriptableUnicodeConverter);
     converter.charset = 'UTF-8';
-    const hash = Cc['@mozilla.org/security/hash;1'].createInstance(Ci.nsICryptoHash);
-    hash.init(Ci.nsICryptoHash.SHA256);
-    // PR_UINT32_MAX: all of the stream.
-    hash.updateFromStream(converter.convertToInputStream(text), 0xFFFFFFFF);
-    return hash.finish(true);
+    return converter.ConvertFromUnicode(text) + converter.Finish();
 };
 
 const PageScripts = class {
     constructor() {
-        this.dir = null;
-        // By the digest of its text: { digest, file, number, url, holders }
+        // number -> { bytes, number, url, holders }
         this.entries = new Map();
-        this.numbers = new Set();
-        // The browser quitting doesn't stop the runtime (see
-        // Extension.onAppShutdown()): the folder goes then too, not left
-        // after each session.
-        this.onQuit = { observe: ( ) => { this.stop(); } };
+        this.removeOldFiles();
     }
 
-    // The folder and its package, made when first needed: in the profile,
-    // not the temporary folder, which may be emptied while the browser
-    // runs; what a browser which crashed left there goes first.
-    // A page can read a script's address (the stack of an Error made as the
-    // script calls it), and the same script runs on many sites: nothing in
-    // it is of this browser or this session, or sites could tell by it that
-    // they have the same visitor.
-    open() {
-        if ( this.dir !== null ) { return this.dir; }
-        const dir = Services.dirsvc.get('ProfLD', Ci.nsIFile);
-        dir.append(`${NAME_PREFIX}-page-scripts`);
-        try {
-            if ( dir.exists() ) { dir.remove(true); }
-        } catch {
-        }
-        dir.createUnique(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
-        const manifest = dir.clone();
-        manifest.append('chrome.manifest');
-        writeTextFile(manifest, `content ${PAGE_SCRIPTS_PACKAGE} ./\n`);
-        Components.manager.addBootstrappedManifestLocation(dir);
-        this.dir = dir;
-        Services.obs.addObserver(this.onQuit, 'profile-before-change', false);
-        return dir;
-    }
-
-    // The file holding `text`, shared by all who hold it.
+    // The entry of `text`, shared by all who hold it. Found by comparing: a
+    // Map keyed by the texts would keep a second copy of each.
     acquire(text) {
-        const digest = digestOf(text);
-        let entry = this.entries.get(digest);
+        const bytes = bytesOf(text);
+        let entry = Array.from(this.entries.values()).find(e => e.bytes === bytes);
         if ( entry === undefined ) {
-            const file = this.open().clone();
             let number = 1;
-            while ( this.numbers.has(number) ) { number += 1; }
-            file.append(`${number}.js`);
-            writeTextFile(file, text);
-            const url = `chrome://${PAGE_SCRIPTS_PACKAGE}/content/${number}.js`;
-            entry = { digest, file, number, url, holders: 0 };
-            this.entries.set(digest, entry);
-            this.numbers.add(number);
-            NetUtil.asyncFetch({ uri: entry.url, loadUsingSystemPrincipal: true }, stream => {
-                try {
-                    stream.close();
-                } catch {
-                }
-            });
+            while ( this.entries.has(number) ) { number += 1; }
+            entry = { bytes, number, url: `${PAGE_SCRIPTS_URL}${number}.js`, holders: 0 };
+            this.entries.set(number, entry);
         }
         entry.holders += 1;
         return entry;
@@ -490,26 +436,28 @@ const PageScripts = class {
 
     release(entry) {
         entry.holders -= 1;
-        if ( entry.holders !== 0 || this.entries.get(entry.digest) !== entry ) { return; }
-        this.entries.delete(entry.digest);
-        try {
-            entry.file.remove(false);
-            this.numbers.delete(entry.number);
-        } catch {
-            // Still open for its first read: it goes with the folder.
+        if ( entry.holders === 0 && this.entries.get(entry.number) === entry ) {
+            this.entries.delete(entry.number);
         }
     }
 
+    // The bytes at a path of the package ("/<n>.js"), or null.
+    bytesAt(path) {
+        const match = /^\/(\d+)\.js$/.exec(path);
+        const entry = match !== null ? this.entries.get(Number(match[1])) : undefined;
+        return entry !== undefined ? entry.bytes : null;
+    }
+
     stop() {
-        const { dir } = this;
-        if ( dir === null ) { return; }
-        this.dir = null;
         this.entries.clear();
-        this.numbers.clear();
-        Services.obs.removeObserver(this.onQuit, 'profile-before-change');
+    }
+
+    // What 1.78.0 and older left in the profile when the browser crashed.
+    removeOldFiles() {
         try {
-            Components.manager.removeBootstrappedManifestLocation(dir);
-            dir.remove(true);
+            const dir = Services.dirsvc.get('ProfLD', Ci.nsIFile);
+            dir.append(`${NAME_PREFIX}-page-scripts`);
+            if ( dir.exists() ) { dir.remove(true); }
         } catch (ex) {
             Cu.reportError(ex);
         }
@@ -537,9 +485,9 @@ const ContentScript = class {
         this.matchOriginAsFallback = details.matchOriginAsFallback === true;
         this.runAt = checkRunAt(details.runAt);
         this.world = checkWorld(details.world);
-        // A MAIN-world script's files, while it is registered (see
+        // A MAIN-world script's texts, while it is registered (see
         // ContentScripts.register()): one PageScripts entry per source.
-        this.pageFiles = null;
+        this.pageEntries = null;
     }
 
     appliesTo(urls, isTop) {
@@ -608,7 +556,7 @@ const ContentContext = class extends Context {
         return Cu.evalInSandbox(text, this.sandbox, 'latest', filename, 1);
     }
 
-    // A script of the MAIN world, from its file (see PageScripts): in the
+    // A script of the MAIN world, by its address (see PageScripts): in the
     // page's own global, exactly as the page's own code -- the page's
     // builtins, `globalThis` the window -- leaving nothing in its DOM.
     evaluateInPage(url) {
@@ -1492,8 +1440,8 @@ const ContentScripts = class {
                 if ( context.unloaded ) { return; }
                 try {
                     if ( script.world === 'MAIN' ) {
-                        // Its file is gone if it was unregistered since.
-                        const entry = script.pageFiles[i];
+                        // Its text is gone if it was unregistered since.
+                        const entry = script.pageEntries[i];
                         if ( entry.holders !== 0 ) {
                             context.evaluateInPage(entry.url);
                         }
@@ -1732,16 +1680,15 @@ const ContentScripts = class {
             throw new ExtensionError('Missing content script options');
         }
         const script = new ContentScript(this.sources, options, context.url);
-        // Written now, so that pages need not wait for them.
         if ( script.world === 'MAIN' ) {
-            script.pageFiles = script.js.map(source =>
+            script.pageEntries = script.js.map(source =>
                 this.pageScripts.acquire(this.sources.textOf(source))
             );
         }
         this.registered.add(script);
         const unregister = ( ) => {
-            if ( this.registered.delete(script) && script.pageFiles !== null ) {
-                for ( const entry of script.pageFiles ) {
+            if ( this.registered.delete(script) && script.pageEntries !== null ) {
+                for ( const entry of script.pageEntries ) {
                     this.pageScripts.release(entry);
                 }
             }

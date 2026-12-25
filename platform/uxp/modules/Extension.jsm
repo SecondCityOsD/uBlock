@@ -403,6 +403,10 @@ const MIME_TYPES = new Map([
 ]);
 const TEXT_TYPE = /^(?:text\/|application\/(?:javascript|json)$|image\/svg)/;
 
+// The host which the chrome package `page-scripts` maps to (chrome.manifest,
+// tools/make-uxp.mjs): the scripts for pages' own global, from memory.
+const PAGE_SCRIPTS_HOST = 'page-scripts';
+
 const ExtensionProtocol = class {
     constructor(extension) {
         this.extension = extension;
@@ -473,11 +477,22 @@ const ExtensionProtocol = class {
         return this.original.newURI(spec, charset, baseURI);
     }
 
+    // UXP's handler's answer. A host without an extension, which any page may
+    // ask for, fails as there, without a script error of ours.
+    originalChannel(method, ...args) {
+        try {
+            return this.original[method](...args);
+        } catch (ex) {
+            Components.returnCode = ex.result || Cr.NS_ERROR_NOT_AVAILABLE;
+        }
+        return null;
+    }
+
     // Without a load info, so nothing to tell a redirect by: Gecko tries
     // this one again for what newChannel2() refused. Never for our files.
     newChannel(uri) {
         if ( uri.host !== this.extension.uuid ) {
-            return this.original.newChannel(uri);
+            return this.originalChannel('newChannel', uri);
         }
         Components.returnCode = Cr.NS_ERROR_NOT_AVAILABLE;
         return null;
@@ -485,7 +500,10 @@ const ExtensionProtocol = class {
 
     newChannel2(uri, loadInfo) {
         if ( uri.host !== this.extension.uuid ) {
-            return this.original.newChannel2(uri, loadInfo);
+            const bytes = this.pageScriptOf(uri, loadInfo);
+            return bytes !== null
+                ? this.channelOf(uri, loadInfo, this.streamOf(bytes), 'application/javascript')
+                : this.originalChannel('newChannel2', uri, loadInfo);
         }
         if ( this.isForeignRedirect(uri, loadInfo) ) {
             Components.returnCode = Cr.NS_ERROR_NOT_AVAILABLE;
@@ -519,6 +537,10 @@ const ExtensionProtocol = class {
         if ( type === 'text/css' ) {
             stream = this.localizedStream(stream);
         }
+        return this.channelOf(uri, loadInfo, stream, type);
+    }
+
+    channelOf(uri, loadInfo, stream, type) {
         const channel = Cc['@mozilla.org/network/input-stream-channel;1']
             .createInstance(Ci.nsIInputStreamChannel);
         channel.setURI(uri);
@@ -532,6 +554,21 @@ const ExtensionProtocol = class {
             result.contentCharset = 'UTF-8';
         }
         return result;
+    }
+
+    // A script for pages' own global (api-content.js, PageScripts), or null:
+    // for the browser's loads only. A page which tries this host gets what it
+    // gets for any host without an extension.
+    pageScriptOf(uri, loadInfo) {
+        const { contentScripts } = this.extension;
+        if ( uri.host !== PAGE_SCRIPTS_HOST || contentScripts === null || loadInfo === null ) {
+            return null;
+        }
+        const isSystem = principal => principal !== null &&
+            Services.scriptSecurityManager.isSystemPrincipal(principal);
+        if ( isSystem(loadInfo.loadingPrincipal) === false ) { return null; }
+        if ( isSystem(loadInfo.triggeringPrincipal) === false ) { return null; }
+        return contentScripts.pageScripts.bytesAt(uri.path);
     }
 
     // Gecko asks content policies about a load once, not about where a
@@ -552,7 +589,11 @@ const ExtensionProtocol = class {
         } finally {
             stream.close();
         }
-        const bytes = unescape(encodeURIComponent(this.extension.localizeString(text)));
+        return this.streamOf(unescape(encodeURIComponent(this.extension.localizeString(text))));
+    }
+
+    // `bytes`: a character per byte.
+    streamOf(bytes) {
         const out = Cc['@mozilla.org/io/string-input-stream;1']
             .createInstance(Ci.nsIStringInputStream);
         out.setData(bytes, bytes.length);

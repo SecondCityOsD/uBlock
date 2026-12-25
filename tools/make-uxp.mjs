@@ -494,11 +494,15 @@ const writeUpdateRdf = (file, addonId, emVersion, xpiPath) => {
     fs.writeFileSync(file, rdf);
 };
 
+// `page-scripts`: the addresses of the scripts which run in pages' own global,
+// answered from memory by the runtime's protocol handler (PageScripts in
+// api-content.js, PAGE_SCRIPTS_HOST in Extension.jsm).
 const writeChromeManifest = des => {
-    fs.writeFileSync(
-        path.join(des, 'chrome.manifest'),
-        `content ${CHROME_PACKAGE} ./\n`
-    );
+    fs.writeFileSync(path.join(des, 'chrome.manifest'), [
+        `content ${CHROME_PACKAGE} ./`,
+        'content page-scripts moz-extension://page-scripts/',
+        '',
+    ].join('\n'));
 };
 
 /******************************************************************************/

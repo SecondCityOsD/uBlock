@@ -3115,6 +3115,39 @@ const runGuards = async function() {
         };
     });
 
+    // Neither address of the scripts which run in the page (PageScripts in
+    // api-content.js) answers a page: as for a name nobody has.
+    await check('pageScriptsOutOfReach', async ( ) => {
+        const { doc } = page;
+        const { contentScripts } = extension;
+        const numbers = Array.from(contentScripts.pageScripts.entries.keys());
+        const file = `${numbers[0]}.js`;
+        const asScript = url => new Promise(resolve => {
+            const script = doc.createElement('script');
+            script.src = url;
+            script.addEventListener('load', ( ) => { resolve('loaded'); });
+            script.addEventListener('error', ( ) => { resolve('error'); });
+            doc.body.appendChild(script);
+            sleep(3000).then(( ) => { resolve('no answer'); });
+        });
+        const seen = {};
+        for ( const url of [
+            `chrome://page-scripts/content/${file}`,
+            `moz-extension://page-scripts/${file}`,
+            `moz-extension://nobody-has-this/${file}`,
+        ] ) {
+            seen[url] = `${await asScript(url)}, ${await fetched(doc, url)}`;
+        }
+        const own = `moz-extension://page-scripts/${file}`;
+        const none = `moz-extension://nobody-has-this/${file}`;
+        const chromeURL = `chrome://page-scripts/content/${file}`;
+        return {
+            ok: numbers.length !== 0 && seen[own] === seen[none] &&
+                /loaded|served/.test(`${seen[own]} ${seen[chromeURL]}`) === false,
+            scripts: numbers.length, seen,
+        };
+    });
+
     await check('shadow', async ( ) => {
         const { doc } = page;
         const has = doc.getElementById('uxp-host-has');
@@ -4292,11 +4325,18 @@ const upgradeStage1 = async function() {
     prefs.setIntPref('upgradeStage', 2);
     prefs.setCharPref('upgradeAt', String(Date.now()));
     prefs.setBoolPref('keepConsoleLog', true);
-    // A copy of the installed package, installed over it.
+    // A copy of the installed package, installed over it; or another one
+    // (--pref=extensions.ublock-uxp.uxpTest.upgradeTo=<path>).
     const copy = outDir.clone();
     copy.append('upgrade.xpi');
     if ( copy.exists() ) { copy.remove(false); }
-    addonData.installPath.copyTo(outDir, 'upgrade.xpi');
+    const upgradeTo = getPref('upgradeTo', '');
+    let next = addonData.installPath;
+    if ( upgradeTo !== '' ) {
+        next = Cc['@mozilla.org/file/local;1'].createInstance(Ci.nsIFile);
+        next.initWithPath(upgradeTo);
+    }
+    next.copyTo(outDir, 'upgrade.xpi');
     const { AddonManager } = Cu.import('resource://gre/modules/AddonManager.jsm', {});
     AddonManager.getInstallForFile(copy, install => { install.install(); });
     // This instance stops; the next one runs the second stage.
@@ -4349,6 +4389,20 @@ const upgradeStage2 = async function() {
                     ? doc.getElementById(POPUP_VIEW_ID).querySelectorAll('.ublock-uxp-popup-browser').length
                     : 0),
         };
+        // A script which runs in the page itself: its chrome package is the
+        // new version's (PageScripts in api-content.js).
+        const { pageScripts } = extension.contentScripts;
+        const text = '\u0639 \u{1F600} \u00E9';
+        const entry = pageScripts.acquire(`window.uxpText = '${text}';`);
+        const target = win.gBrowser.addTab('about:blank');
+        Services.scriptloader.loadSubScriptWithOptions(entry.url, {
+            target: target.linkedBrowser.contentWindow, charset: 'UTF-8', ignoreCache: true,
+        });
+        const got = Cu.waiveXrays(target.linkedBrowser.contentWindow).uxpText;
+        report.pageScript = { ok: got === text, got };
+        win.gBrowser.removeTab(target);
+        pageScripts.release(entry);
+        report.pageScript.gone = pageScripts.bytesAt(`/${entry.number}.js`) === null;
         report.blocking = await probeBlocking(win, server, 60000);
         report.errors = errorsSince(upgradeAt);
     } catch (ex) {
@@ -4368,6 +4422,7 @@ const upgradeStage2 = async function() {
             popup: pass(report.popup === 'loaded', report.popup),
             oneOfEach: pass(parts.buttons === 1 && parts.keysets <= 1 &&
                 parts.views === (isBasilisk ? 1 : 0) && parts.popupBrowsers === 0, parts),
+            pageScript: pass(report.pageScript && report.pageScript.ok && report.pageScript.gone, report.pageScript),
             blocks: pass(blocking.blocked === true, blocking),
             noErrors: pass(errors !== undefined && errors.runtime.length === 0 && errors.ubo.length === 0,
                 errors),
