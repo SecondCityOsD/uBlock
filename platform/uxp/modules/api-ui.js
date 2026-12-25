@@ -412,6 +412,22 @@ const TOOLBAR_SPECIAL_ITEMS = new Map([
     [ 'spring', 'toolbarspring' ],
 ]);
 
+// Legacy uBO's button (1.16.x), on Pale Moon.
+const LEGACY_BUTTON_ID = 'uBlock0-legacy-button';
+
+// The items a toolbar's `currentset` names: as persisted, else those it has.
+const itemsOf = toolbar =>
+    (toolbar.getAttribute('currentset') || toolbar.currentSet || '')
+        .split(/\s*,\s*/)
+        .filter(id => id !== '' && id !== '__empty');
+
+// Not one hidden, nor a menu bar which shows only while Alt is pressed.
+const isToolbarShown = toolbar => {
+    if ( toolbar.getAttribute('autohide') === 'true' ) { return false; }
+    const style = toolbar.ownerDocument.defaultView.getComputedStyle(toolbar);
+    return style.display !== 'none' && style.visibility === 'visible';
+};
+
 const customizeDialogStyleOf = id => `
 #${id} {
     list-style-image: var(${cssProperty('icon')}) !important;
@@ -488,40 +504,18 @@ const PaleMoonButton = class {
     }
 
     // Onto the toolbar whose persisted `currentset` names the button, where
-    // it names it: before the first item after it which the toolbar has; on
-    // first run, at the end of the navigation bar.
+    // it names it. On first run, one which the user sees: where legacy uBO
+    // has or had its button, else at the end of the navigation bar, else of
+    // the first toolbar shown. On a hidden one, the button is nowhere to be
+    // found, the Customize Toolbar dialog's palette included.
     place(doc, toolbox) {
-        const toolbars = Array.from(toolbox.externalToolbars || []);
-        for ( const child of toolbox.children ) {
-            if ( child.localName === 'toolbar' ) { toolbars.push(child); }
-        }
+        const isUsable = toolbar => typeof toolbar.insertItem === 'function';
+        const own = Array.from(toolbox.children).filter(child => child.localName === 'toolbar');
+        const toolbars = Array.from(toolbox.externalToolbars || []).concat(own).filter(isUsable);
         for ( const toolbar of toolbars ) {
-            const currentset = (toolbar.getAttribute('currentset') || '').split(/\s*,\s*/);
-            const index = currentset.indexOf(this.id);
-            if ( index === -1 || typeof toolbar.insertItem !== 'function' ) { continue; }
-            let before = null;
-            // `currentset` names spaces, separators and flexible spaces by
-            // their kind ("spacer", "separator", "spring"), not by their IDs,
-            // made up as the toolbar is built: the nth of a kind there is the
-            // toolbar's nth element of that kind.
-            const kindsSeen = new Map();
-            for ( let i = 0; i < currentset.length && before === null; i++ ) {
-                const id = currentset[i];
-                const kind = TOOLBAR_SPECIAL_ITEMS.get(id);
-                let nth = 0;
-                if ( kind !== undefined ) {
-                    nth = kindsSeen.get(id) || 0;
-                    kindsSeen.set(id, nth + 1);
-                }
-                if ( i <= index ) { continue; }
-                const node = kind !== undefined
-                    ? Array.from(toolbar.children).filter(n => n.localName === kind)[nth]
-                    : doc.getElementById(id);
-                if ( node && node.parentNode === toolbar ) {
-                    before = node;
-                }
-            }
-            toolbar.insertItem(this.id, before);
+            const index = itemsOf(toolbar).indexOf(this.id);
+            if ( index === -1 ) { continue; }
+            toolbar.insertItem(this.id, this.itemAfter(toolbar, index));
             return;
         }
         let placed = false;
@@ -529,17 +523,58 @@ const PaleMoonButton = class {
             placed = Services.prefs.getBoolPref(PREF_BUTTON_PLACED);
         } catch {
         }
-        const navbar = doc.getElementById('nav-bar');
         if ( placed && this.isFirstRun === false ) { return; }
-        if ( navbar === null || typeof navbar.insertItem !== 'function' ) { return; }
+        const navbar = doc.getElementById('nav-bar');
+        if ( navbar === null || isUsable(navbar) === false ) { return; }
         if ( this.isFirstRun === false ) {
             this.isFirstRun = true;
             dispatch(( ) => { this.isFirstRun = false; });
         }
-        navbar.insertItem(this.id, null);
-        navbar.setAttribute('currentset', navbar.currentSet);
-        doc.persist(navbar.id, 'currentset');
+        let toolbar = navbar;
+        let index = -1;
+        // A window without toolbars (a site's popup) tells nothing.
+        if ( doc.defaultView.toolbar.visible ) {
+            const shown = [ navbar, ...own, ...toolbars ].filter(bar =>
+                isUsable(bar) && isToolbarShown(bar)
+            );
+            const legacy = shown.find(bar => itemsOf(bar).includes(LEGACY_BUTTON_ID));
+            toolbar = legacy || shown[0] || navbar;
+            index = itemsOf(toolbar).indexOf(LEGACY_BUTTON_ID);
+        }
+        // The items as persisted, not `currentSet`: the places of the buttons
+        // of add-ons disabled now stay theirs.
+        const items = itemsOf(toolbar);
+        toolbar.insertItem(this.id, index !== -1 ? this.itemAfter(toolbar, index) : null);
+        items.splice(index !== -1 ? index + 1 : items.length, 0, this.id);
+        toolbar.setAttribute('currentset', items.join());
+        doc.persist(toolbar.id, 'currentset');
         Services.prefs.setBoolPref(PREF_BUTTON_PLACED, true);
+    }
+
+    // The first item which a toolbar has, of those its `currentset` names
+    // after the index-th; null if there is none.
+    itemAfter(toolbar, index) {
+        const items = itemsOf(toolbar);
+        // `currentset` names spaces, separators and flexible spaces by
+        // their kind ("spacer", "separator", "spring"), not by their IDs,
+        // made up as the toolbar is built: the nth of a kind there is the
+        // toolbar's nth element of that kind.
+        const kindsSeen = new Map();
+        for ( let i = 0; i < items.length; i++ ) {
+            const id = items[i];
+            const kind = TOOLBAR_SPECIAL_ITEMS.get(id);
+            let nth = 0;
+            if ( kind !== undefined ) {
+                nth = kindsSeen.get(id) || 0;
+                kindsSeen.set(id, nth + 1);
+            }
+            if ( i <= index ) { continue; }
+            const node = kind !== undefined
+                ? Array.from(toolbar.children).filter(n => n.localName === kind)[nth]
+                : toolbar.ownerDocument.getElementById(id);
+            if ( node && node.parentNode === toolbar ) { return node; }
+        }
+        return null;
     }
 
     // The button's place stays in `currentset`, for the next start.

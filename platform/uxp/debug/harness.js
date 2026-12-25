@@ -5156,6 +5156,97 @@ const runJavaScriptOff = async function() {
 
 /******************************************************************************/
 
+// The first place of Pale Moon's toolbar button (PaleMoonButton.place() in
+// api-ui.js): on a toolbar which the user sees. Each case is a new window,
+// which takes its toolbars from what the profile holds of them.
+const LEGACY_BUTTON_ID = 'uBlock0-legacy-button';
+
+const runButtonPlace = async function() {
+    const app = `${Services.appinfo.name} ${Services.appinfo.version}`;
+    if ( Services.appinfo.name === 'Basilisk' ) {
+        return { summary: { app, skipped: 'CustomizableUI places the button there' } };
+    }
+    const report = { cases: {} };
+    const checks = {};
+    const id = 'ublock-uxp-button';
+    let failure = null;
+    try {
+        await whenUBOReady();
+        const win = Services.wm.getMostRecentWindow('navigator:browser');
+        const doc = win.document;
+        const barOf = barId => doc.getElementById(barId);
+        const bars = [ 'nav-bar', 'toolbar-menubar', 'PersonalToolbar', 'TabsToolbar' ];
+        const attributes = [ 'collapsed', 'autohide', 'currentset' ];
+        const before = bars.map(barId => attributes.map(name => barOf(barId).getAttribute(name)));
+        const set = (barId, name, value) => {
+            barOf(barId).setAttribute(name, value);
+            doc.persist(barId, name);
+        };
+        const withoutOurs = value => value.split(',').filter(item => item !== id).join();
+        const inNewWindow = async ( ) => {
+            const other = win.OpenBrowserWindow();
+            await waitFor(( ) => other.document.readyState === 'complete' && other.gBrowser, 15000, 'a window');
+            await sleep(1500);
+            const button = other.document.getElementById(id);
+            const bar = button !== null ? button.parentNode : null;
+            const seen = {
+                bar: bar !== null ? bar.id : null,
+                width: button !== null ? Math.round(button.getBoundingClientRect().width) : 0,
+                previous: button !== null && button.previousElementSibling !== null
+                    ? button.previousElementSibling.id
+                    : null,
+                last: bar !== null && bar.lastElementChild === button,
+                currentset: bar !== null ? bar.getAttribute('currentset') : null,
+            };
+            other.close();
+            return seen;
+        };
+        // `changes`: [ toolbar, attribute, value ].
+        const firstRun = async (name, changes, ok) => {
+            bars.forEach((barId, i) => {
+                attributes.forEach((attribute, j) => { set(barId, attribute, before[i][j]); });
+                set(barId, 'currentset', withoutOurs(barOf(barId).getAttribute('currentset')));
+            });
+            for ( const change of changes ) { set(...change); }
+            Services.prefs.clearUserPref('extensions.ublock-uxp.toolbarButtonPlaced');
+            const seen = await inNewWindow();
+            report.cases[name] = seen;
+            checks[name] = seen.width !== 0 && ok(seen) ? 'PASS' : `FAIL: ${JSON.stringify(seen)}`;
+        };
+        const navBarHidden = [ 'nav-bar', 'collapsed', 'true' ];
+        const menuBarShown = [ 'toolbar-menubar', 'autohide', 'false' ];
+        const items = withoutOurs(barOf('nav-bar').getAttribute('currentset') || barOf('nav-bar').currentSet);
+        const withLegacy = items.replace(',', `,${LEGACY_BUTTON_ID},`);
+
+        await firstRun('navigationBar', [], seen => seen.bar === 'nav-bar' && seen.last);
+        await firstRun('navigationBarHidden', [ navBarHidden ],
+            seen => seen.bar !== 'nav-bar' && seen.bar !== 'toolbar-menubar');
+        // The place stays, for the next window.
+        report.cases.nextWindow = await inNewWindow();
+        checks.nextWindow = report.cases.nextWindow.bar === report.cases.navigationBarHidden.bar &&
+            report.cases.nextWindow.width !== 0 ? 'PASS' : `FAIL: ${JSON.stringify(report.cases.nextWindow)}`;
+        await firstRun('onlyMenuBarShown', [ navBarHidden, menuBarShown ],
+            seen => seen.bar === 'toolbar-menubar');
+        await firstRun('besideLegacy', [ [ 'nav-bar', 'currentset', withLegacy ] ],
+            seen => seen.bar === 'nav-bar' && seen.previous === items.split(',')[0] &&
+                seen.currentset.includes(`${LEGACY_BUTTON_ID},${id},`));
+        await firstRun('besideLegacyOnMenuBar', [
+            menuBarShown,
+            [ 'toolbar-menubar', 'currentset', `menubar-items,${LEGACY_BUTTON_ID}` ],
+        ], seen => seen.bar === 'toolbar-menubar');
+        await firstRun('legacyOnHiddenBar', [
+            navBarHidden,
+            [ 'nav-bar', 'currentset', withLegacy ],
+        ], seen => seen.bar !== 'nav-bar');
+    } catch (ex) {
+        failure = `${ex}\n${ex && ex.stack}`;
+    }
+    report.summary = { app, checks, cases: report.cases, failure, ownErrors: ownErrors(consoleLines) };
+    return report;
+};
+
+/******************************************************************************/
+
 // Steps of uBO's startup which fail (startupStep() in start.js): uBO blocks all
 // the same, and keeps the user's lists. Its background page is started again
 // for each, with the browser API failing the way it would.
@@ -5435,6 +5526,7 @@ const scenarios = {
     'few-lists': runFewLists,
     'start-failures': runStartFailures,
     'js-off': runJavaScriptOff,
+    'button-place': runButtonPlace,
 };
 
 // Filters and user settings given to uBO through managed storage.
