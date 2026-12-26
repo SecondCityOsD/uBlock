@@ -52,6 +52,9 @@
 //             'few-lists' ... check a start with hardly any list selected
 //             'start-failures' ... check that uBO blocks and keeps the
 //                        user's lists when steps of its startup fail
+//             'js-off'   ... check uBO with JavaScript off in the browser
+//             'button-place' ... check the toolbar and the size which Pale
+//                        Moon's toolbar button gets
 //             and write <scenario>.json
 //   autoQuit  true    quit the application once the scenario is done
 // Without autoQuit, a manually installed debug build never quits the browser.
@@ -5158,8 +5161,29 @@ const runJavaScriptOff = async function() {
 
 // The first place of Pale Moon's toolbar button (PaleMoonButton.place() in
 // api-ui.js): on a toolbar which the user sees. Each case is a new window,
-// which takes its toolbars from what the profile holds of them.
+// which takes its toolbars from what the profile holds of them. And the size
+// of its icon, which goes by its toolbar's `iconsize`.
 const LEGACY_BUTTON_ID = 'uBlock0-legacy-button';
+
+const buttonIconSizes = async function(doc, id) {
+    const button = doc.getElementById(id);
+    const bar = button.closest('toolbar');
+    const icon = doc.getAnonymousElementByAttribute(button, 'class', 'toolbarbutton-icon');
+    const before = bar.getAttribute('iconsize');
+    const sizeAt = async iconsize => {
+        bar.setAttribute('iconsize', iconsize);
+        await sleep(200);
+        const { width, height } = icon.getBoundingClientRect();
+        return `${width}x${height}`;
+    };
+    const sizes = {
+        asInstalled: await sizeAt(before),
+        large: await sizeAt('large'),
+        small: await sizeAt('small'),
+    };
+    bar.setAttribute('iconsize', before);
+    return sizes;
+};
 
 const runButtonPlace = async function() {
     const app = `${Services.appinfo.name} ${Services.appinfo.version}`;
@@ -5218,6 +5242,11 @@ const runButtonPlace = async function() {
         const items = withoutOurs(barOf('nav-bar').getAttribute('currentset') || barOf('nav-bar').currentSet);
         const withLegacy = items.replace(',', `,${LEGACY_BUTTON_ID},`);
 
+        const sizes = await buttonIconSizes(doc, id);
+        report.iconSizes = sizes;
+        checks.iconSizes = sizes.asInstalled === '16x16' && sizes.large === '24x24' && sizes.small === '16x16'
+            ? 'PASS'
+            : `FAIL: ${JSON.stringify(sizes)}`;
         await firstRun('navigationBar', [], seen => seen.bar === 'nav-bar' && seen.last);
         await firstRun('navigationBarHidden', [ navBarHidden ],
             seen => seen.bar !== 'nav-bar' && seen.bar !== 'toolbar-menubar');

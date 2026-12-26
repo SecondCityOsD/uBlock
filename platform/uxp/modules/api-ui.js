@@ -428,6 +428,19 @@ const isToolbarShown = toolbar => {
     return style.display !== 'none' && style.visibility === 'visible';
 };
 
+// The icon where the toolbar's icons are large: 24 pixels, as legacy uBO's.
+// The toolbar tells, not the toolbox: the default theme, whose own icons are
+// 18 pixels at either size, sets the navigation bar's `iconsize` to small
+// even when the toolbox's is large.
+const largeIconStyleOf = id => `
+toolbar[iconsize="large"] #${id} {
+    list-style-image: var(${cssProperty('icon-large')}) !important;
+}
+toolbar[iconsize="large"] #${id} > .toolbarbutton-badge-stack > .toolbarbutton-icon {
+    width: 24px;
+    height: 24px;
+}`;
+
 const customizeDialogStyleOf = id => `
 #${id} {
     list-style-image: var(${cssProperty('icon')}) !important;
@@ -446,6 +459,7 @@ const PaleMoonButton = class {
         this.action = action;
         this.id = BUTTON_ID;
         this.panelId = `${this.id}-panel`;
+        this.style = largeIconStyleOf(this.id);
         this.buttons = new WeakMap();
         this.views = new WeakMap();
         this.dialogStyleURI = `data:text/css;charset=utf-8,${
@@ -648,6 +662,7 @@ const BasiliskButton = class {
         this.action = action;
         this.id = BUTTON_ID;
         this.viewId = BASILISK_VIEW_ID;
+        this.style = '';
         // Each window's panelview, and the popup each panelview shows.
         // While shown, the panelview is in a panel's anonymous content,
         // where getElementById() does not find it.
@@ -846,7 +861,7 @@ const BrowserAction = class {
             ? new BasiliskButton(this)
             : new PaleMoonButton(this);
         this.styleURI = `data:text/css;charset=utf-8,${
-            encodeURIComponent(buttonStyleOf(this.host.id) + POPUP_PANEL_STYLE)
+            encodeURIComponent(buttonStyleOf(this.host.id) + this.host.style + POPUP_PANEL_STYLE)
         }`;
     }
 
