@@ -2295,7 +2295,40 @@ const runUI = async function() {
 // and dark, at its widest (firewall pane shown). The whole page shows (no
 // panel clips it), the panel has no frame of its own color around it and
 // an arrow of the page's color; the popup goes with its panel. Captures of
-// each, to look at.
+// each, to look at. Then on a screen too small for it, which everything
+// drawn larger makes of this one: all of the popup is on the screen, and
+// what does not fit scrolls into view. Once open, it stays as it is.
+
+// As high as the popup's screen is made, in CSS pixels
+const SMALL_SCREEN_HEIGHT = 400;
+
+// Whether the popup's last hostname and the last item of its main pane can
+// be scrolled into the part of it which its panel shows; and where that is.
+const popupReach = function(browser, panel) {
+    const { contentWindow, contentDocument } = browser;
+    const { top, bottom } = browser.getBoundingClientRect();
+    const end = Math.min(bottom, panel.getBoundingClientRect().bottom) - top;
+    const lastOf = selector => Array.from(contentDocument.querySelectorAll(selector))
+        .filter(node => node.offsetHeight !== 0)
+        .pop();
+    const canScroll = node => /^(auto|scroll)$/.test(contentWindow.getComputedStyle(node).overflowY);
+    const isReached = node => {
+        if ( canScroll(contentDocument.body) ) { contentWindow.scrollTo(0, 1e6); }
+        for ( let n = node.parentElement; n !== null; n = n.parentElement ) {
+            if ( canScroll(n) ) { n.scrollTop = 1e6; }
+        }
+        const rect = node.getBoundingClientRect();
+        return rect.top >= 0 && rect.bottom <= end + 1;
+    };
+    const hostname = isReached(lastOf('#firewall > div'));
+    // The main pane is above the hostnames when the popup is narrow: its
+    // last item is not the page's last.
+    contentWindow.scrollTo(0, 0);
+    const item = lastOf('#moreOrLess');
+    item.scrollIntoView(false);
+    const { bottom: itemBottom } = item.getBoundingClientRect();
+    return { hostname, item: itemBottom > 0 && itemBottom <= end + 1, end: Math.round(end) };
+};
 
 const runPopup = async function() {
     const report = { cases: {} };
@@ -2362,6 +2395,14 @@ const runPopup = async function() {
         const arrow = anon('panel-arrow');
         const cw = popupDoc.defaultView;
         const shown = browser.getBoundingClientRect();
+        const { availTop, availHeight } = win.screen;
+        const panelTop = panel ? win.mozInnerScreenY + panel.getBoundingClientRect().top : 0;
+        const panelBottom = panel ? win.mozInnerScreenY + panel.getBoundingClientRect().bottom : 0;
+        let sizeEvents = 0;
+        const onSize = ( ) => { sizeEvents += 1; };
+        browser.addEventListener('MozScrolledAreaChanged', onSize, true);
+        await sleep(500);
+        browser.removeEventListener('MozScrolledAreaChanged', onSize, true);
         const contentStyle = content ? win.getComputedStyle(content) : null;
         const out = {
             panel: panel ? panel.id || panel.className : 'none',
@@ -2377,6 +2418,12 @@ const runPopup = async function() {
                 ? [ 'top', 'right', 'bottom', 'left' ].map(side => contentStyle.getPropertyValue(`padding-${side}`)).join(' ')
                 : null,
             arrow: arrow ? win.getComputedStyle(arrow).listStyleImage.slice(0, 32) : null,
+            screen: `${availTop} to ${availTop + availHeight}`,
+            panelOnScreen: `${Math.round(panelTop)} to ${Math.round(panelBottom)}`,
+            cutOff: Math.round(shown.bottom - (panelBottom - win.mozInnerScreenY)),
+            offScreen: panelTop < availTop - 1 || panelBottom > availTop + availHeight + 1,
+            sizeEvents,
+            reach: popupReach(browser, panel),
         };
         out.capture = await captureScreen(`popup-${name.replace(/ /g, '-')}.png`);
         closeAll();
@@ -2394,23 +2441,34 @@ const runPopup = async function() {
         await callUBO(bgWindow, 'changeUserSettings', 'advancedUserEnabled', true);
         await callUBO(bgWindow, 'changeUserSettings', 'popupPanelSections', 31);
         const places = isBasilisk ? [ 'nav-bar', 'menu-panel', 'overflow' ] : [ 'nav-bar' ];
+        const run = async (where, how) => {
+            const name = `${where} ${how}`;
+            try {
+                await place(where);
+                await open();
+                report.cases[name] = await measure(name);
+            } catch (ex) {
+                report.cases[name] = { error: String(ex) };
+                closeAll();
+                await sleep(500);
+            }
+        };
         for ( const where of places ) {
             for ( const theme of [ 'light', 'dark' ] ) {
-                const name = `${where} ${theme}`;
-                try {
-                    await callUBO(bgWindow, 'changeUserSettings', 'uiTheme', theme);
-                    await place(where);
-                    await open();
-                    report.cases[name] = await measure(name);
-                } catch (ex) {
-                    report.cases[name] = { error: String(ex) };
-                    closeAll();
-                    await sleep(500);
-                }
+                await callUBO(bgWindow, 'changeUserSettings', 'uiTheme', theme);
+                await run(where, theme);
             }
         }
         await place('nav-bar');
+        const scale = win.devicePixelRatio * win.screen.availHeight / SMALL_SCREEN_HEIGHT;
+        Services.prefs.setCharPref('layout.css.devPixelsPerPx', scale.toFixed(2));
+        await sleep(1500);
+        for ( const where of places ) {
+            await run(where, 'small screen');
+        }
+        await place('nav-bar');
     } finally {
+        Services.prefs.clearUserPref('layout.css.devPixelsPerPx');
         server.stop();
     }
 
@@ -2436,6 +2494,12 @@ const runPopup = async function() {
                 if ( /^url\("data:image\/svg\+xml/.test(c.arrow) === false ) { failures.push(`arrow ${c.arrow}`); }
             }
             if ( c.closed !== true ) { failures.push('the popup stayed'); }
+            if ( c.offScreen || c.cutOff > 1 ) {
+                failures.push(`panel ${c.panelOnScreen}, screen ${c.screen}, ${c.cutOff} px cut off`);
+            }
+            if ( c.reach.hostname === false ) { failures.push('the last hostname is out of reach'); }
+            if ( c.reach.item === false ) { failures.push('the end of the main pane is out of reach'); }
+            if ( c.sizeEvents > 2 ) { failures.push(`${c.sizeEvents} size changes while open`); }
         }
         checks[name] = failures.length === 0 ? 'PASS' : `FAIL: ${failures.join('; ')}`;
     }

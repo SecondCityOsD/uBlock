@@ -39,6 +39,20 @@ a {
     padding: 0;
     position: relative;
     }
+/* [uBlock-UXP] A popup is no higher than the screen has room for: the list
+   of hostnames scrolls within that height, else the whole page. Not `vh`:
+   the popup is sized to its page, measured without a height, and then
+   percentages have no effect, whereas `vh` is of the height it has */
+:root.desktop body {
+    overflow-y: auto;
+    }
+:root.desktop:not(.portrait):not(.intab),
+:root.desktop:not(.portrait):not(.intab) body {
+    height: 100%;
+    }
+:root.desktop:not(.portrait):not(.intab) #panes {
+    max-height: 100%;
+    }
 #main {
     align-self: flex-start;
     max-width: 340px;
@@ -731,6 +745,17 @@ body:not([data-more*="e"]) [data-more="e"] {
     }
 :root.portrait #main {
     max-width: unset;
+    }
+/* [uBlock-UXP] As narrow as a scrollbar leaves it, but the width it asks for
+   stays: the page would be laid out narrower than its popup */
+:root.desktop.portrait #main {
+    min-width: unset;
+    }
+:root.desktop.portrait #main::before {
+    content: '';
+    display: block;
+    max-width: 100%;
+    width: var(--popup-main-min-width);
     }
 :root.portrait #firewall {
     max-height: unset;

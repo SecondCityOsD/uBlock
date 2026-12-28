@@ -217,8 +217,38 @@ const POPUP_PANEL_PROPERTIES = [
     cssProperty('popup-arrow-horizontal'),
 ];
 
+// What a panel adds to the height of a popup in it: its arrow, and the edges
+// of all that is around the popup. Added up, not measured as what the panel
+// is higher than the popup: a panel cut off at the end of the screen tells
+// nothing, nor does one still zooming in as it opens.
+const VERTICAL_EDGES = [
+    'padding-top', 'padding-bottom', 'border-top-width', 'border-bottom-width',
+];
+const VERTICAL_MARGINS = [ 'margin-top', 'margin-bottom' ];
+
+const panelFrameHeight = function(browser, panel) {
+    const { document, getComputedStyle } = browser.ownerGlobal;
+    const domUtils = Cc['@mozilla.org/inspector/dom-utils;1'].getService(Ci.inIDOMUtils);
+    const sum = (node, names) => {
+        const style = getComputedStyle(node);
+        return names.reduce((total, name) =>
+            total + (parseFloat(style.getPropertyValue(name)) || 0), 0);
+    };
+    let height = sum(panel, VERTICAL_EDGES);
+    const parentOf = node => domUtils.getParentForNode(node, true);
+    for ( let node = parentOf(browser); node !== null && node !== panel; node = parentOf(node) ) {
+        height += sum(node, VERTICAL_EDGES) + sum(node, VERTICAL_MARGINS);
+    }
+    const arrow = document.getAnonymousElementByAttribute(panel, 'class', 'panel-arrowbox');
+    if ( arrow !== null ) {
+        height += arrow.boxObject.height + sum(arrow, VERTICAL_MARGINS);
+    }
+    return height;
+};
+
 // A popup page in a content <browser>, sized to its content (at most 800 by
-// 600, as in Firefox). It may close itself with window.close().
+// 600, as in Firefox, and no higher than the screen has room for: a page
+// which needs more scrolls). It may close itself with window.close().
 //
 // `fitted`: the popup is as wide as its container, which the browser sizes
 // (Basilisk's menu panel, as with Firefox 52's popups there), and the page
@@ -251,6 +281,7 @@ const PopupView = class {
         this.fitted = fitted;
         this.observer = null;
         this.resizePending = false;
+        this.measuring = false;
         // The panel given the page's colors, and those colors.
         this.panel = null;
         this.color = '';
@@ -285,6 +316,10 @@ const PopupView = class {
             break;
         }
         default:
+            // Laid out without a height, then with the largest it may have,
+            // the page has other sizes than the one it ends up with: were
+            // the events for those to measure it again, it would never end.
+            if ( this.measuring ) { break; }
             this.resizeSoon();
             break;
         }
@@ -305,31 +340,59 @@ const PopupView = class {
     resize() {
         const { browser } = this;
         if ( browser === null ) { return; }
+        // First, as the panel's padding goes with it.
+        this.paintPanel();
         const maxWidth = this.fitted
             ? Math.floor(browser.getBoundingClientRect().width)
             : POPUP_MAX_WIDTH;
+        const maxHeight = Math.min(this.heightOnScreen(), POPUP_MAX_HEIGHT);
         // Not laid out yet: a later event comes.
-        if ( maxWidth < 1 ) { return; }
+        if ( maxWidth < 1 || maxHeight < 1 ) { return; }
         const width = {};
         const height = {};
         let ratio = 1;
+        this.measuring = true;
         try {
+            const { docShell } = browser;
             ratio = browser.contentWindow.devicePixelRatio || 1;
-            browser.docShell.contentViewer.getContentSizeConstrained(
+            docShell.contentViewer.getContentSizeConstrained(
                 maxWidth * ratio,
-                POPUP_MAX_HEIGHT * ratio,
+                maxHeight * ratio,
                 width,
                 height
             );
+            // The page may scroll only if it needs more than it gets: no
+            // scrollbar shows for a moment as it grows.
+            const { ScrollOrientation_Y, Scrollbar_Auto, Scrollbar_Never } = Ci.nsIScrollable;
+            docShell.QueryInterface(Ci.nsIScrollable).setDefaultScrollbarPreferences(
+                ScrollOrientation_Y,
+                height.value < Math.floor(maxHeight * ratio) ? Scrollbar_Never : Scrollbar_Auto
+            );
         } catch {
             return;
+        } finally {
+            this.measuring = false;
         }
         const size = (value, max) => Math.min(Math.max(Math.ceil(value / ratio), 1), max);
         if ( this.fitted === false ) {
             browser.style.width = `${size(width.value, POPUP_MAX_WIDTH)}px`;
         }
-        browser.style.height = `${size(height.value, POPUP_MAX_HEIGHT)}px`;
-        this.paintPanel();
+        browser.style.height = `${size(height.value, maxHeight)}px`;
+    }
+
+    // The largest height with which the panel fits on the screen, below the
+    // button or above it: the browser puts it where there is more room, and
+    // cuts off what goes beyond. 0 if the panel is not open yet.
+    heightOnScreen() {
+        const { browser } = this;
+        const panel = panelOf(browser);
+        const anchor = panel !== null ? panel.anchorNode : null;
+        if ( !anchor ) { return 0; }
+        const { mozInnerScreenY, screen } = browser.ownerGlobal;
+        const { top, bottom } = anchor.getBoundingClientRect();
+        const above = mozInnerScreenY + top - screen.availTop;
+        const below = screen.availTop + screen.availHeight - mozInnerScreenY - bottom;
+        return Math.floor(Math.max(above, below) - panelFrameHeight(browser, panel));
     }
 
     // The panel around the page gets POPUP_PANEL_STYLE, then the page's
