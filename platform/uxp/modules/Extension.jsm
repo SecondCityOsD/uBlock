@@ -123,10 +123,17 @@ var dispatchSoon = function(fn) {
     });
 };
 
-// Whether a browser window has its tabs. One still loading may have its
-// `gBrowser`, the element, before the binding which gives it the rest: it
-// counts as no window yet, or whatever goes through all tabs fails on it.
-var hasTabs = win => Boolean(win.gBrowser && win.gBrowser.tabs);
+// Whether a browser window has its tabs. One still loading counts as no
+// window yet, and is not asked: reading its `gBrowser` makes the browser
+// build its toolbars there and then, before their saved attributes are on
+// them, and Pale Moon's custom toolbars, made from those, are missing from
+// the window for good. It may also have its `gBrowser`, the element, before
+// the binding which gives it the rest.
+var hasTabs = win => {
+    const { document } = win;
+    return document !== null && document.readyState === 'complete' &&
+        Boolean(win.gBrowser && win.gBrowser.tabs);
+};
 
 // The open browser windows which have their tabs.
 var browserWindows = function*() {
