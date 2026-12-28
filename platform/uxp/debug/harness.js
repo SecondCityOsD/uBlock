@@ -3361,8 +3361,12 @@ const leftovers = async function(addonId, uuid) {
         const ids = store.getIDsEnumerator(doc);
         while ( ids.hasMore() ) {
             const id = ids.getNext();
-            if ( store.getValue(doc, id, 'currentset').includes('ublock-uxp-button') ) {
-                buttonPlacement = { toolbar: id };
+            const attributes = store.getAttributeEnumerator(doc, id);
+            while ( attributes.hasMore() ) {
+                const name = attributes.getNext();
+                const value = store.getValue(doc, id, name);
+                if ( value.includes('ublock-uxp-button') === false ) { continue; }
+                buttonPlacement = Object.assign(buttonPlacement || {}, { [`${id} ${name}`]: value });
             }
         }
     }
@@ -3386,6 +3390,14 @@ const runUninstall = async function(disableFirst) {
         const { ext } = await whenUBOReady();
         const { id, uuid } = ext;
         await sleep(2000);
+        // Pale Moon: on a toolbar which the user made too.
+        const { documentURI } = Services.wm.getMostRecentWindow('navigator:browser').document;
+        const isPaleMoon = Services.appinfo.name === 'Pale Moon';
+        const store = Cc['@mozilla.org/xul/xulstore;1'].getService(Ci.nsIXULStore);
+        if ( isPaleMoon ) {
+            store.setValue(documentURI, 'customToolbars', 'toolbar1',
+                'Uxp Test|collapsed-false|print-button,ublock-uxp-button,history-button');
+        }
         report.before = await leftovers(id, uuid);
         const { AddonManager } = Cu.import('resource://gre/modules/AddonManager.jsm', {});
         const addon = await new Promise(resolve => { AddonManager.getAddonByID(id, resolve); });
@@ -3405,6 +3417,13 @@ const runUninstall = async function(disableFirst) {
         report.addonGone = await new Promise(resolve => {
             AddonManager.getAddonByID(id, found => { resolve(found === null); });
         });
+        if ( isPaleMoon ) {
+            report.customToolbar = store.getValue(documentURI, 'customToolbars', 'toolbar1');
+            checks.customToolbar =
+                report.customToolbar === 'Uxp Test|collapsed-false|print-button,history-button'
+                    ? 'PASS'
+                    : `FAIL: ${JSON.stringify(report.customToolbar)}`;
+        }
         report.errorsDuringUninstall = (Services.console.getMessageArray() || [])
             .filter(m => m instanceof Ci.nsIScriptError && m.timeStamp >= uninstallStarted &&
                 (m.flags & Ci.nsIScriptError.warningFlag) === 0)
@@ -5163,6 +5182,11 @@ const runJavaScriptOff = async function() {
 // api-ui.js): on a toolbar which the user sees. Each case is a new window,
 // which takes its toolbars from what the profile holds of them. And the size
 // of its icon, which goes by its toolbar's `iconsize`.
+//
+// Toolbars which the user made are made anew in each window, from what is
+// saved on the <toolbarset>: the button's place on one is kept there. The
+// profile comes with one, which the first window has to have: were a window
+// looked into before it has loaded, it would have none.
 const LEGACY_BUTTON_ID = 'uBlock0-legacy-button';
 
 const buttonIconSizes = async function(doc, id) {
@@ -5207,6 +5231,15 @@ const runButtonPlace = async function() {
             doc.persist(barId, name);
         };
         const withoutOurs = value => value.split(',').filter(item => item !== id).join();
+        const toolbarset = barOf('navigator-toolbox').toolbarset;
+        const setCustom = items => {
+            if ( items === null ) {
+                toolbarset.removeAttribute('toolbar1');
+            } else {
+                toolbarset.setAttribute('toolbar1', `Uxp Test|collapsed-false|${items}`);
+            }
+            doc.persist(toolbarset.id, 'toolbar1');
+        };
         const inNewWindow = async ( ) => {
             const other = win.OpenBrowserWindow();
             await waitFor(( ) => other.document.readyState === 'complete' && other.gBrowser, 15000, 'a window');
@@ -5221,6 +5254,8 @@ const runButtonPlace = async function() {
                     : null,
                 last: bar !== null && bar.lastElementChild === button,
                 currentset: bar !== null ? bar.getAttribute('currentset') : null,
+                customBars: other.document.querySelectorAll('toolbar[customindex]').length,
+                saved: other.document.getElementById(toolbarset.id).getAttribute('toolbar1'),
             };
             other.close();
             return seen;
@@ -5247,6 +5282,19 @@ const runButtonPlace = async function() {
         checks.iconSizes = sizes.asInstalled === '16x16' && sizes.large === '24x24' && sizes.small === '16x16'
             ? 'PASS'
             : `FAIL: ${JSON.stringify(sizes)}`;
+        // The one which the profile comes with (see uxp-test.mjs), in the
+        // window which loaded as the add-on started.
+        const customId = '__customToolbar_Uxp_Test';
+        const check = (name, seen, ok) => {
+            report.cases[name] = seen;
+            checks[name] = ok ? 'PASS' : `FAIL: ${JSON.stringify(seen)}`;
+        };
+        const atStart = barOf(customId);
+        check('customBarAtStart', {
+            items: atStart !== null ? atStart.currentSet : null,
+            saved: toolbarset.getAttribute('toolbar1'),
+        }, atStart !== null && atStart.currentSet === 'print-button,history-button');
+        setCustom(null);
         await firstRun('navigationBar', [], seen => seen.bar === 'nav-bar' && seen.last);
         await firstRun('navigationBarHidden', [ navBarHidden ],
             seen => seen.bar !== 'nav-bar' && seen.bar !== 'toolbar-menubar');
@@ -5267,6 +5315,27 @@ const runButtonPlace = async function() {
             navBarHidden,
             [ 'nav-bar', 'currentset', withLegacy ],
         ], seen => seen.bar !== 'nav-bar');
+
+        const customItems = `print-button,${LEGACY_BUTTON_ID},history-button`;
+        const customItemsWithOurs = `print-button,${LEGACY_BUTTON_ID},${id},history-button`;
+        setCustom(customItems);
+        await firstRun('besideLegacyOnCustomBar', [], seen => seen.bar === customId &&
+            seen.previous === 'print-button' &&
+            seen.saved === `Uxp Test|collapsed-false|${customItemsWithOurs}`);
+        let seen = await inNewWindow();
+        check('customBarNextWindow', seen, seen.bar === customId && seen.width !== 0);
+        // As 1.78.2 left it: saved where Pale Moon does not look.
+        const store = Cc['@mozilla.org/xul/xulstore;1'].getService(Ci.nsIXULStore);
+        setCustom(customItems);
+        store.setValue(doc.documentURI, customId, 'currentset', customItemsWithOurs);
+        seen = await inNewWindow();
+        check('customBarRecovered', seen, seen.bar === customId &&
+            seen.saved === `Uxp Test|collapsed-false|${customItemsWithOurs}`);
+        // Then taken off by the user: it stays off.
+        setCustom(customItems);
+        seen = await inNewWindow();
+        check('customBarTakenOff', seen, seen.bar === null && seen.customBars === 1);
+        setCustom(null);
     } catch (ex) {
         failure = `${ex}\n${ex && ex.stack}`;
     }

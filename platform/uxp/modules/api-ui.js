@@ -421,6 +421,23 @@ const itemsOf = toolbar =>
         .split(/\s*,\s*/)
         .filter(id => id !== '' && id !== '__empty');
 
+// A toolbar which the user made. Pale Moon makes those anew in each window,
+// from what it has saved on the toolbox's <toolbarset>, an attribute each
+// (`toolbar1`, `toolbar2`...): "Name|collapsed-false|items", before 27.2
+// "Name:items". See toolbar.xml and customizeToolbar.js there.
+const isCustomToolbar = toolbar => toolbar.hasAttribute('customindex');
+const SAVED_TOOLBAR = /^toolbar\d+$/;
+
+const savedToolbarOf = value => {
+    const separator = value.includes('|') ? '|' : ':';
+    const at = value.lastIndexOf(separator) + 1;
+    return {
+        name: value.slice(0, value.indexOf(separator)),
+        items: value.slice(at),
+        withItems: items => `${value.slice(0, at)}${items}`,
+    };
+};
+
 // Not one hidden, nor a menu bar which shows only while Alt is pressed.
 const isToolbarShown = toolbar => {
     if ( toolbar.getAttribute('autohide') === 'true' ) { return false; }
@@ -469,6 +486,8 @@ const PaleMoonButton = class {
         this.dialogs = new Set();
         // While the windows open at the first run get the button.
         this.isFirstRun = false;
+        // Meanwhile: the toolbar 1.78.2 had it on, see takeMisplacedId().
+        this.misplacedId = '';
     }
 
     start() {
@@ -526,6 +545,7 @@ const PaleMoonButton = class {
         const isUsable = toolbar => typeof toolbar.insertItem === 'function';
         const own = Array.from(toolbox.children).filter(child => child.localName === 'toolbar');
         const toolbars = Array.from(toolbox.externalToolbars || []).concat(own).filter(isUsable);
+        const misplacedId = this.takeMisplacedId(toolbars);
         for ( const toolbar of toolbars ) {
             const index = itemsOf(toolbar).indexOf(this.id);
             if ( index === -1 ) { continue; }
@@ -537,12 +557,16 @@ const PaleMoonButton = class {
             placed = Services.prefs.getBoolPref(PREF_BUTTON_PLACED);
         } catch {
         }
-        if ( placed && this.isFirstRun === false ) { return; }
+        if ( placed && this.isFirstRun === false && misplacedId === '' ) { return; }
         const navbar = doc.getElementById('nav-bar');
         if ( navbar === null || isUsable(navbar) === false ) { return; }
         if ( this.isFirstRun === false ) {
             this.isFirstRun = true;
-            dispatch(( ) => { this.isFirstRun = false; });
+            this.misplacedId = misplacedId;
+            dispatch(( ) => {
+                this.isFirstRun = false;
+                this.misplacedId = '';
+            });
         }
         let toolbar = navbar;
         let index = -1;
@@ -551,8 +575,9 @@ const PaleMoonButton = class {
             const shown = [ navbar, ...own, ...toolbars ].filter(bar =>
                 isUsable(bar) && isToolbarShown(bar)
             );
+            const misplaced = shown.find(bar => bar.id === this.misplacedId);
             const legacy = shown.find(bar => itemsOf(bar).includes(LEGACY_BUTTON_ID));
-            toolbar = legacy || shown[0] || navbar;
+            toolbar = misplaced || legacy || shown[0] || navbar;
             index = itemsOf(toolbar).indexOf(LEGACY_BUTTON_ID);
         }
         // The items as persisted, not `currentSet`: the places of the buttons
@@ -560,9 +585,45 @@ const PaleMoonButton = class {
         const items = itemsOf(toolbar);
         toolbar.insertItem(this.id, index !== -1 ? this.itemAfter(toolbar, index) : null);
         items.splice(index !== -1 ? index + 1 : items.length, 0, this.id);
-        toolbar.setAttribute('currentset', items.join());
-        doc.persist(toolbar.id, 'currentset');
+        this.saveItems(toolbar, toolbox, items.join());
         Services.prefs.setBoolPref(PREF_BUTTON_PLACED, true);
+    }
+
+    // For the windows to come and the next start.
+    saveItems(toolbar, toolbox, items) {
+        const doc = toolbar.ownerDocument;
+        toolbar.setAttribute('currentset', items);
+        if ( isCustomToolbar(toolbar) === false ) {
+            doc.persist(toolbar.id, 'currentset');
+            return;
+        }
+        // By name, which Pale Moon keeps unique: its numbers change as
+        // toolbars are removed.
+        const { toolbarset } = toolbox;
+        if ( !toolbarset ) { return; }
+        for ( const { name, value } of Array.from(toolbarset.attributes) ) {
+            if ( SAVED_TOOLBAR.test(name) === false ) { continue; }
+            const saved = savedToolbarOf(value);
+            if ( saved.name !== toolbar.getAttribute('toolbarname') ) { continue; }
+            toolbarset.setAttribute(name, saved.withItems(items));
+            doc.persist(toolbarset.id, name);
+        }
+    }
+
+    // 1.78.2 saved the button's first place on a custom toolbar in that
+    // toolbar's own `currentset`, which Pale Moon does not read: the button
+    // was gone at the next start. The ID of the toolbar it was on, or ''.
+    // Only once, as the button may be taken off on purpose later.
+    takeMisplacedId(toolbars) {
+        const store = Cc['@mozilla.org/xul/xulstore;1'].getService(Ci.nsIXULStore);
+        let found = '';
+        for ( const { id } of toolbars.filter(isCustomToolbar) ) {
+            const items = store.getValue(BROWSER_URL, id, 'currentset');
+            if ( items === '' ) { continue; }
+            store.removeValue(BROWSER_URL, id, 'currentset');
+            if ( items.split(/\s*,\s*/).includes(this.id) ) { found = id; }
+        }
+        return found;
     }
 
     // The first item which a toolbar has, of those its `currentset` names
@@ -1749,25 +1810,37 @@ const forgetBrowserUI = function() {
         CustomizableUI.removeWidgetFromArea(BUTTON_ID);
         return;
     }
-    // Pale Moon: the button's ID out of the toolbars' `currentset`, as
-    // persisted for the windows to come and in the open ones.
-    const names = value => value.split(/\s*,\s*/);
-    const without = value => names(value).filter(id => id !== BUTTON_ID).join(',');
+    // Pale Moon: the button's ID out of the toolbars' items, as persisted
+    // for the windows to come and in the open ones; those of custom toolbars
+    // are on the <toolbarset>. The attribute's new value, or undefined if it
+    // does not name the button.
+    const without = (attribute, value) => {
+        const saved = SAVED_TOOLBAR.test(attribute) ? savedToolbarOf(value) : null;
+        if ( saved === null && attribute !== 'currentset' ) { return; }
+        const items = (saved !== null ? saved.items : value).split(/\s*,\s*/);
+        if ( items.includes(BUTTON_ID) === false ) { return; }
+        // Without a value, a toolbar would get its default items.
+        const kept = items.filter(id => id !== BUTTON_ID).join() || '__empty';
+        return saved !== null ? saved.withItems(kept) : kept;
+    };
     const store = Cc['@mozilla.org/xul/xulstore;1'].getService(Ci.nsIXULStore);
     const ids = store.getIDsEnumerator(BROWSER_URL);
     while ( ids.hasMore() ) {
         const id = ids.getNext();
-        const currentset = store.getValue(BROWSER_URL, id, 'currentset');
-        if ( names(currentset).includes(BUTTON_ID) ) {
-            store.setValue(BROWSER_URL, id, 'currentset', without(currentset));
+        const attributes = store.getAttributeEnumerator(BROWSER_URL, id);
+        while ( attributes.hasMore() ) {
+            const attribute = attributes.getNext();
+            const value = without(attribute, store.getValue(BROWSER_URL, id, attribute));
+            if ( value === undefined ) { continue; }
+            store.setValue(BROWSER_URL, id, attribute, value);
         }
     }
     const windows = Services.wm.getEnumerator('navigator:browser');
     while ( windows.hasMoreElements() ) {
-        for ( const toolbar of windows.getNext().document.querySelectorAll('toolbar[currentset]') ) {
-            const currentset = toolbar.getAttribute('currentset');
-            if ( names(currentset).includes(BUTTON_ID) ) {
-                toolbar.setAttribute('currentset', without(currentset));
+        for ( const node of windows.getNext().document.querySelectorAll('toolbar, toolbarset') ) {
+            for ( const { name, value } of Array.from(node.attributes) ) {
+                const kept = without(name, value);
+                if ( kept !== undefined ) { node.setAttribute(name, kept); }
             }
         }
     }

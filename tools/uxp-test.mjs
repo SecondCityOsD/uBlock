@@ -206,6 +206,16 @@ const writeUserJS = function(profileDir, prefs) {
     fs.writeFileSync(path.join(profileDir, 'user.js'), lines.join('\n') + '\n');
 };
 
+// The `button-place` scenario starts with a toolbar which the user made, as
+// Pale Moon saves it.
+const writeCustomToolbar = function(profileDir) {
+    fs.writeFileSync(path.join(profileDir, 'xulstore.json'), JSON.stringify({
+        'chrome://browser/content/browser.xul': {
+            customToolbars: { toolbar1: 'Uxp Test|collapsed-false|print-button,history-button' },
+        },
+    }));
+};
+
 const prepareProfile = function(key, xpi, options) {
     const profileDir = path.join(PROFILES, key, 'profile');
     if ( options.keepProfile === false ) {
@@ -221,6 +231,9 @@ const prepareProfile = function(key, xpi, options) {
         ...(options.script !== '' ? { [`${TEST_PREFS}script`]: options.script } : {}),
         ...options.prefs,
     });
+    if ( key === 'palemoon' && options.scenario === 'button-place' ) {
+        writeCustomToolbar(profileDir);
+    }
     for ( const file of [ xpi, ...options.otherXPIs ] ) {
         fs.copyFileSync(file, path.join(profileDir, 'extensions', `${addonIdOf(file)}.xpi`));
     }
