@@ -963,6 +963,23 @@ async function backupUserData() {
     return { localData, userData };
 }
 
+// [uBlock-UXP] Filter lists which legacy uBO (1.16) has under another name, or
+// as one list where uBO has several: a backup made with it would lose them
+// without a word. Only what uBO offers today: the other lists which legacy
+// uBO has and uBO does not were removed for a reason, or never uBO's.
+const legacyFilterLists = new Map([
+    [ 'easylist-optimized', [ 'easylist' ] ],
+    [ 'easyprivacy-optimized', [ 'easyprivacy' ] ],
+    [ 'fanboy-annoyance', [
+        'easylist-annoyances',
+        'easylist-newsletters',
+        'easylist-notifications',
+        'fanboy-cookiemonster',
+        'fanboy-social',
+    ] ],
+    [ 'ublock-cookies', [ 'ublock-cookies-easylist' ] ],
+]);
+
 async function restoreUserData(request) {
     const userData = request.userData;
 
@@ -1041,7 +1058,11 @@ async function restoreUserData(request) {
         : userData.userFilters;
     µb.saveUserFilters(userFilters);
     if ( Array.isArray(userData.selectedFilterLists) ) {
-        await µb.saveSelectedFilterLists(userData.selectedFilterLists);
+        await µb.saveSelectedFilterLists(
+            userData.selectedFilterLists.flatMap(listKey =>
+                legacyFilterLists.get(listKey) ?? listKey
+            )
+        );
     }
 
     vAPI.app.restart();
