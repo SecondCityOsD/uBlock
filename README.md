@@ -34,7 +34,7 @@ It is uBO's own code, with the same filtering engine, filter lists, popup, dashb
 
 ## Installation
 
-1. Disable or remove any other content blocker, the legacy uBlock Origin 1.16 included (its settings are not carried over).
+1. Disable or remove any other content blocker, the legacy uBlock Origin 1.16 included. To keep its settings, first save them with *Back up to file* on the Settings pane of its dashboard, and load that file with *Restore from file* on the same pane of the new one.
 2. Download the `.xpi` file of the [latest release][Latest].
 3. Open the file in Pale Moon or Basilisk, or drag it onto the browser's window.
 
